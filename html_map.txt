@@ -1,0 +1,6 @@
+Commit: a85877e2 | Lines: 1928 | Bytes: 100993
+Style blocks: 1 | Script tags: 7
+IDs (2): fb-card-grid, fb-pick-count
+Functions (27): _fbFlushQueue, _fbListenState, _fbRenderCardPick, _fbSyncAfterAction, _fbWriteState, _onlineFullSync, _onlineSyncAfterAction, allCards, fbChangeCardLimit, fbCheckBothReady, fbCleanup, fbCopyCode, fbCreateRoom, fbInit, fbJoinRoom, fbLaunchBattle, fbLobbyBack, fbNameChanged, fbPlayerReady, fbResetConfig, fbSaveConfig, fbShowJoin, fbShowSetup, let, openFbEmojiPicker, openFbLobby, p1Deck
+Events (1): click
+Sound refs (0): 
