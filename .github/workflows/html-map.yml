@@ -1,0 +1,54 @@
+name: Update HTML Map
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'index.html'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-map:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Generate html_map.txt
+        run: |
+          python3 - << 'EOF'
+          import re, os
+          from pathlib import Path
+
+          html = Path("index.html").read_text(encoding="utf-8", errors="replace")
+          lines = html.splitlines()
+          scripts = re.findall(r"<script\b[^>]*>", html, flags=re.I)
+          styles = re.findall(r"<style\b[^>]*>", html, flags=re.I)
+          ids = re.findall(r'\bid=["\']([^"\']+)["\']', html, flags=re.I)
+          funcs = re.findall(r'(?:function\s+([A-Za-z0-9_$]+)|(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?\()', html)
+          events = re.findall(r'addEventListener\(\s*["\']([^"\']+)["\']', html)
+          sounds = re.findall(r'Sounds/[^"\'\s)]+', html, flags=re.I)
+          func_names = sorted({a or b for a, b in funcs})
+          sha = os.environ.get("GITHUB_SHA", "")[:8]
+
+          out = [
+              f"Commit: {sha} | Lines: {len(lines)} | Bytes: {len(html.encode('utf-8'))}",
+              f"Style blocks: {len(styles)} | Script tags: {len(scripts)}",
+              f"IDs ({len(set(ids))}): " + ", ".join(sorted(set(ids))[:120]),
+              f"Functions ({len(func_names)}): " + ", ".join(func_names[:120]),
+              f"Events ({len(set(events))}): " + ", ".join(sorted(set(events))),
+              f"Sound refs ({len(set(sounds))}): " + ", ".join(sorted(set(sounds))[:80]),
+          ]
+
+          Path("html_map.txt").write_text("\n".join(out), encoding="utf-8")
+          EOF
+
+      - name: Commit and push html_map.txt
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add html_map.txt
+          git diff --cached --quiet || (git commit -m "chore: update html_map.txt [skip ci]" && git push)
