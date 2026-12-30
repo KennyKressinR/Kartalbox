@@ -1,6 +1,23 @@
 <!DOCTYPE html>
 <html lang="es">
 <head>
+<script>
+(function(){const L=[];
+window.klog=(...a)=>{L.push(new Date().toISOString().slice(11,23)+' '+a.map(x=>{try{return typeof x==='string'?x:x instanceof Error?x.stack||x.message:JSON.stringify(x)}catch(e){return String(x)}}).join(' ').slice(0,200));if(L.length>117)L.shift()};
+['log','warn','error'].forEach(k=>{const o=console[k].bind(console);console[k]=(...a)=>{klog(k,...a);o(...a)}});
+addEventListener('error',e=>klog('JSERR',e.message,'línea',e.lineno));
+addEventListener('unhandledrejection',e=>klog('PROMESA',e.reason));
+addEventListener('DOMContentLoaded',()=>{const b=document.createElement('button');b.textContent='•••';b.setAttribute('aria-label','Copiar log');
+b.style.cssText='position:fixed;left:0;bottom:env(safe-area-inset-bottom,0px);z-index:2147483646;background:none;border:0;color:#999;opacity:.3;font-size:11px;padding:6px';
+b.onclick=()=>{let r='-';try{r=onlineRole}catch(e){}
+const txt=['KARTALIA red v44 · rol: '+r+' · online: '+navigator.onLine,navigator.userAgent.slice(0,150),...L].join('\n');
+const o=document.createElement('div');o.style.cssText='position:fixed;inset:0;z-index:2147483647;background:#000e;padding:40px 12px 12px;display:flex;flex-direction:column;gap:8px';
+o.innerHTML='<textarea readonly style="flex:1;font:11px monospace"></textarea><button style="padding:12px">Copiar</button><button style="padding:12px">Cerrar</button>';
+const t=o.querySelector('textarea'),[c,x]=o.querySelectorAll('button');t.value=txt;x.onclick=()=>o.remove();
+c.onclick=()=>{t.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}if(!ok&&navigator.clipboard)navigator.clipboard.writeText(txt).catch(()=>{});c.textContent='Copiado'};
+document.body.appendChild(o)};
+document.body.appendChild(b)})})();
+</script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
 <script>(function(){try{var d=+localStorage.getItem("kart_dpi");if(d&&d!==100&&d>=25&&d<=150){var z=d/100,r=document.documentElement;r.style.zoom=z;r.style.setProperty("--kvz",z);if(d>100)r.classList.add("kdpi-big");}}catch(e){}})();</script>
@@ -15950,7 +15967,7 @@ function _askLeaveLobby(){ var host=false; try{ host=(onlineRole==='host'); }cat
 </script>
 <script>
 /* ===== Sala local: botón CONTINUAR del anfitrión + control de versión entre los dos celulares ===== */
-window.APP_VER='balance-v18';
+window.APP_VER='balance-v18 · red v44';
 window._lanHostContinue=function(){ var b=document.getElementById('lobby-start-btn'); if(b) b.style.display='none';
  try{ showOnlineSetup(); }catch(e){ console.warn('[continuar]',e); }
  try{ send({type:'CONNECTED',hostName:lanProfile.name,hostEmoji:lanProfile.emoji||'🦊'}); }catch(e){}
@@ -17780,7 +17797,7 @@ function link(tx,shut){
  c.drop=()=>{if(!c.open)return;c.open=false;clearInterval(t);c.emit('close')};
  c.close=()=>{try{shut()}catch(e){}c.drop()};
  c.recv=s=>{if(s.length>4e6)return c.close();let d;try{d=JSON.parse(s)}catch(e){return}c.last=Date.now();if(d&&!d._hb)c.emit('data',d)};
- const t=setInterval(()=>{if(Date.now()-c.last>30000)c.close();else c.send({_hb:1})},5000);
+ let tk=Date.now();const t=setInterval(()=>{if(Date.now()-tk>15000)c.last=Date.now();tk=Date.now();if(Date.now()-c.last>90000)c.close();else c.send({_hb:1})},5000);
  return c;
 }
 const say=(m)=>{$('kd-st').textContent=m};
@@ -17798,57 +17815,164 @@ function lobby(host,title){
  $('online-setup-panel').style.display='none';$('lobby-title').textContent=title;
 }
 const port=()=>{const p=+$('kd-port').value;return p>=1024&&p<=65535?p:0};
-function host(){
- if(!wss())return say('Para crear partida necesitas la app (APK). Desde el navegador solo puedes unirte.');
- const p=port(),key=$('kd-key').value; if(!p)return say('El puerto va de 1024 a 65535.');
- if(!prep('host'))return;
- let raw=null,c=null;
- const peer=emitter({direct:true,open:false,id:'puerto '+p,destroy(){this.destroyed=true;if(c)c.close();try{wss().stop(()=>{},()=>{})}catch(e){}}});
- const status=m=>{$('lobby-status-txt').textContent=m};
- const handlers={tcpNoDelay:true,
-  onFailure:()=>status('❌ El servidor se detuvo.'),
-  onOpen:r=>{setTimeout(()=>{if(!raw||r.uuid!==raw.uuid)try{wss().close(r,1008,'auth')}catch(e){}},8000)},
-  onMessage:(r,msg)=>{
-   if(raw&&r.uuid===raw.uuid)return c.recv(String(msg));
-   let d;try{d=JSON.parse(msg)}catch(e){return}
-   const no=why=>{wss().send(r,JSON.stringify({_no:why}));setTimeout(()=>wss().close(r,1008,'no'),300)};
-   if(!d||!d._hi)return;
-   if(c&&c.open)return no('La partida ya está llena.');
-   if(key&&d.key!==key)return no('Contraseña incorrecta.');
-   raw=r;c=link(s=>wss().send(r,s),()=>wss().close(r,1000,'bye'));
-   onlineConn=c;setupConnHandlers(c);wss().send(r,'{"_ok":1}');
-   $('lobby-dot').className='lobby-dot green';status('✅ Rival conectado');
-   setTimeout(()=>send({type:'CONNECTED',hostName:onlineProfile.name,hostEmoji:onlineProfile.emoji}),300);
-  },
-  onClose:r=>{if(raw&&r.uuid===raw.uuid){const old=c;raw=null;old.drop();if(onlineConn===old){onlineConn=null;status('El rival se desconectó. Esperando...')}}}
+/* ===== v43 · red: directa + relevo por internet (MQTT sobre WSS, 3 brokers) ===== */
+const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081/mqtt'];
+const rid=()=>Math.random().toString(36).slice(2,10);
+const hash=s=>{let a=2166136261,b=5381;for(const ch of s){const c=ch.codePointAt(0);a=Math.imul(a^c,16777619);b=Math.imul(b,33)^c}return (a>>>0).toString(36)+(b>>>0).toString(36)};
+function mqtt(url,topic,onMsg){
+ const E=new TextEncoder(),D=new TextDecoder(),host=url.split('/')[2];
+ let ws,buf=[],timer,again,dead=false,rx=0,tries=0;
+ const m={ok:false};
+ const str=t=>{const b=E.encode(t);return [b.length>>8,b.length&255,...b]};
+ const pkt=(h,head,body=[])=>{let n=head.length+body.length;const len=[];do{let d=n%128;n=n/128|0;len.push(n?d|128:d)}while(n);const o=new Uint8Array(1+len.length+head.length+body.length);o[0]=h;o.set(len,1);o.set(head,1+len.length);o.set(body,1+len.length+head.length);return o};
+ function open(){
+  clearTimeout(again);if(dead)return;buf=new Uint8Array(0);
+  try{ws=new WebSocket(url,'mqtt')}catch(e){klog('broker no abre',host,e);return retry()}
+  const w=ws;w.binaryType='arraybuffer';rx=Date.now();
+  w.onopen=()=>w.send(pkt(16,[...str('MQTT'),4,2,0,40,...str('k'+rid())]));
+  w.onmessage=e=>{if(w!==ws)return;rx=Date.now();const inc=new Uint8Array(e.data),j=new Uint8Array(buf.length+inc.length);j.set(buf);j.set(inc,buf.length);buf=j;
+   for(;;){let i=1,n=0,mul=1,d;do{if(i>=buf.length)return;d=buf[i++];n+=(d&127)*mul;mul*=128}while(d&128);if(buf.length<i+n)return;
+    const type=buf[0]>>4,p=buf.slice(i,i+n);buf=buf.slice(i+n);
+    if(type===2){if(p[1])w.close();else w.send(pkt(130,[0,1],[...str(topic),0]))}
+    else if(type===9){m.ok=true;tries=0;klog('broker listo',host)}
+    else if(type===3){let f;try{f=JSON.parse(D.decode(p.slice(2+(p[0]<<8|p[1]))))}catch(x){continue}try{onMsg(f)}catch(x){klog('error al recibir',x)}}}};
+  w.onclose=()=>{if(w!==ws)return;if(m.ok)klog('broker cerrado',host);m.ok=false;retry()};
+ }
+ const retry=()=>{clearTimeout(again);if(!dead)again=setTimeout(open,Math.min(8000,1000*++tries))};
+ timer=setInterval(()=>{if(ws&&ws.readyState===1){if(Date.now()-rx>60000)ws.close();else ws.send(new Uint8Array([192,0]))}},15000);
+ const wake=()=>{if(!document.hidden&&!m.ok&&(!ws||ws.readyState>1))open()};
+ document.addEventListener('visibilitychange',wake);
+ m.pub=(t,s)=>{if(m.ok&&ws.readyState===1)ws.send(pkt(48,str(t),E.encode(s)))};
+ m.stop=()=>{dead=true;clearInterval(timer);clearTimeout(again);document.removeEventListener('visibilitychange',wake);try{ws.close()}catch(e){}};
+ open();return m;
+}
+function relay(room,side,onFrame){
+ const base='kart43/'+room+'/',all=BROKERS.map(u=>mqtt(u,base+side,onFrame));
+ return {send:o=>{const t=JSON.stringify(o);all.forEach(b=>b.pub(base+(side==='h'?'g':'h'),t))},ok:()=>all.some(b=>b.ok),stop:()=>all.forEach(b=>b.stop())};
+}
+/* ===== v44 · una sola red para todos los modos: WiFi local + internet ===== */
+const SVC='_kartalia._tcp.',ZD='local.',zc=()=>window.cordova&&cordova.plugins&&cordova.plugins.zeroconf;
+const note=m=>{klog(m);if(typeof toast==='function')toast(m)};
+const alarm=m=>{klog(m);_kModal('Problema de conexión',m+' Copia el log con •••.','Entendido',()=>{})};
+const diagnose=(up,was)=>!navigator.onLine?'Error E1: tu teléfono no tiene red (WiFi o datos apagados).':!up?'Error E2: no hay salida a internet (o la red la bloquea) y tampoco se llega por la WiFi local.':was?'Error E3: el otro jugador dejó de responder (cerró la app, se quedó sin red o sin batería).':'Error E4: sala no encontrada (código, IP o contraseña incorrectos, sala cerrada o versión vieja).';
+const Em=o=>{const h={};o.on=(e,f)=>((h[e]=h[e]||[]).push(f),o);o.off=(e,f)=>(h[e]=(h[e]||[]).filter(x=>x!==f&&x.f!==f),o);o.once=(e,f)=>{const w=a=>{o.off(e,w);f(a)};w.f=f;return o.on(e,w)};o.emit=(e,a)=>(h[e]||[]).slice().forEach(f=>{try{f(a)}catch(x){klog('evento',e,x)}});return o};
+function session(sid,x){
+ const c=Em({open:false,dead:false,lost:false,last:Date.now(),socks:new Set(),peer:x.remote,metadata:x.meta});
+ let out=0,inn=0,ack=0,tick=Date.now();const pend=new Map(),hold=new Map();
+ const tx=(f,both)=>{f.s=sid;f.a=inn;const t=JSON.stringify(f);let fast=false;c.socks.forEach(k=>{try{k(t);fast=true}catch(e){c.socks.delete(k)}});if(!fast||both)x.relay(f)};
+ c.send=d=>{if(c.dead)return;pend.set(++out,d);tx({n:out,d})};
+ c.frame=f=>{
+  if(c.dead)return;if(f.bye){klog('el otro salió');return c.end()}
+  c.last=Date.now();if(c.lost){c.lost=false;note('✅ Reconectado')}
+  for(const n of pend.keys())if(n<=f.a)pend.delete(n);
+  if(f.n){if(f.n>inn)hold.set(f.n,f.d);while(hold.has(inn+1)){const d=hold.get(++inn);hold.delete(inn);c.emit('data',d)}if(!ack)ack=setTimeout(()=>{ack=0;tx({})},150)}
  };
- const go=()=>wss().start(p,handlers,async()=>{
-   peer.open=true;status('Servidor iniciado. Esperando jugador...');
-   let ip='';try{ip=(await(await fetch('https://api.ipify.org')).text()).trim()}catch(e){}
-   const data=/^[\d.]{7,15}$/.test(ip)?ip+':'+p:'';
-   peer.id=data||('puerto '+p);$('lobby-code-display').textContent=data||'IP no detectada · puerto '+p;
- },()=>{say('No se pudo abrir el puerto '+p+'. Prueba otro.');$('kd').hidden=false});
- onlinePeer=peer;lobby(true,'CONEXIÓN DIRECTA');$('lobby-code-display').textContent='···';
- wss().stop(go,go);
+ c.opened=()=>{if(c.open||c.dead)return;c.open=true;c.last=Date.now();c.emit('open')};
+ c.end=()=>{if(c.dead)return;const was=c.open;c.dead=true;c.open=false;clearInterval(timer);x.end&&x.end();if(was)c.emit('close')};
+ c.close=()=>{if(!c.dead)tx({bye:1},true);c.end()};
+ const timer=setInterval(()=>{
+  const now=Date.now();if(now-tick>15000)c.last=now;tick=now;if(!c.open)return;
+  tx({},true);let k=0;for(const n of pend.keys()){tx({n,d:pend.get(n)},true);if(++k>11)break}
+  const idle=now-c.last;
+  if(idle>9000){if(!c.lost){c.lost=true;note('📶 Reconectando…')}x.retry&&x.retry()}
+  if(idle>120000){alarm(diagnose(x.up(),true));c.end()}
+ },3000);
+ return c;
+}
+let since=0,seen=0;
+function Hybrid(id,o){
+ o=o||{};const key=o.key||'',pw=hash('pw|'+key);
+ const me=Em({id:id||'kn-'+rid(),open:false,destroyed:false,disconnected:false,reconnect(){},disconnect(){}});
+ const topic=room=>hash(String(room).toLowerCase()+'|'+key);
+ if(id){
+  let cur=null,curId=null,srv=false,tried=0,warned=false;const socks={},t0=Date.now();
+  const r=relay(topic(id),'h',f=>handle(f));
+  const reply=(msg,k)=>{try{k&&k(JSON.stringify(msg))}catch(e){}r.send(msg)};
+  const handle=(f,k)=>{
+   if(!f.hi){if(f.s===curId&&cur){if(k)cur.socks.add(k);cur.frame(f)}return}
+   if(f.k!==pw)return reply({s:f.s,no:'Contraseña incorrecta.'},k);
+   if(f.s===curId&&cur&&!cur.dead){if(k)cur.socks.add(k);cur.last=Date.now();return reply({s:f.s,ok:1},k)}
+   if(cur&&!cur.dead&&Date.now()-cur.last<15000)return reply({s:f.s,no:'La partida ya está llena.'},k);
+   if(cur)cur.end();curId=f.s;const c=cur=session(f.s,{relay:m=>r.send(m),up:()=>r.ok()||srv,remote:f.s,meta:f.m});
+   if(k)c.socks.add(k);reply({s:f.s,ok:1},k);me.emit('connection',c);setTimeout(c.opened,50);
+  };
+  const serve=()=>{
+   if(!wss()||srv||me.destroyed||Date.now()-tried<8000)return;tried=Date.now();
+   const h={tcpNoDelay:true,onFailure:()=>{srv=false;klog('servidor local caído')},
+    onMessage:(w,msg)=>{let f;try{f=JSON.parse(msg)}catch(e){return}handle(f,socks[w.uuid]||(socks[w.uuid]=t=>wss().send(w,t)))},
+    onClose:w=>{if(cur)cur.socks.delete(socks[w.uuid]);delete socks[w.uuid]}};
+   const go=()=>wss().start(o.port||8765,h,(a,p)=>{srv=true;klog('servidor local en',p);if(me.destroyed)return wss().stop(()=>{},()=>{});try{zc()&&zc().register(SVC,ZD,id,p,{},()=>{},()=>{})}catch(e){}},e=>klog('puerto local no abrió',e));
+   wss().stop(go,go);
+  };
+  const poll=setInterval(()=>{serve();
+   if(!me.open&&(r.ok()||srv)){me.open=true;me.emit('open',id)}
+   else if(!me.open&&!warned&&Date.now()-t0>30000){warned=true;alarm(diagnose(false))}},500);
+  me.destroy=()=>{if(me.destroyed)return;me.destroyed=true;me.open=false;clearInterval(poll);if(cur)cur.close();setTimeout(()=>{r.stop();try{zc()&&zc().unregister(SVC,ZD,id);wss()&&wss().stop(()=>{},()=>{})}catch(e){}},600);me.emit('close')};
+ }else{
+  const conns=[];setTimeout(()=>{if(!me.destroyed){me.open=true;me.emit('open',me.id)}},0);
+  me.connect=(remote,opt)=>{
+   const room=String(remote).toLowerCase(),sid=rid();if(!since||Date.now()-seen>30000)since=Date.now();
+   let ws=null,at=0,addr=o.url||(/^\d+(\.\d+){3}(:\d+)?$/.test(room)?'ws://'+(room.includes(':')?room:room+':8765'):null);
+   const hello={s:sid,hi:1,k:pw,m:opt&&opt.metadata};
+   const on=f=>{if(f.s!==sid||c.dead)return;
+    if(f.no){me.emit('error',{type:'peer-unavailable',message:f.no});alarm(f.no);return c.end()}
+    if(f.ok){since=0;c.last=Date.now();return c.opened()}c.frame(f)};
+   const r=relay(topic(room),'g',on);
+   const dial=()=>{
+    if(c.dead||!addr||(ws&&ws.readyState<2)||Date.now()-at<4000)return;at=Date.now();
+    let w;try{w=ws=new WebSocket(addr)}catch(e){return klog('vía local no permitida',e)}
+    const k=t=>{if(w.readyState!==1)throw 0;w.send(t)};
+    w.onopen=()=>{klog('vía local abierta');c.socks.add(k);w.send(JSON.stringify(hello))};
+    w.onmessage=e=>{let f;try{f=JSON.parse(e.data)}catch(x){return}on(f)};
+    w.onclose=()=>c.socks.delete(k);
+   };
+   const c=session(sid,{relay:m=>r.send(m),up:()=>r.ok()||!!(ws&&ws.readyState===1),remote,meta:hello.m,retry:dial,
+    end:()=>{clearInterval(hi);setTimeout(()=>{r.stop();try{ws&&ws.close()}catch(e){}},600)}});
+   if(!o.url&&zc())try{zc().watch(SVC,ZD,z=>{const v=z&&z.service;if(v&&z.action==='resolved'&&v.name.toLowerCase().indexOf(room)===0&&v.ipv4Addresses&&v.ipv4Addresses[0]){addr='ws://'+v.ipv4Addresses[0]+':'+v.port;dial()}},()=>{})}catch(e){klog('búsqueda local',e)}
+   const hi=setInterval(()=>{seen=Date.now();if(c.open)return;r.send(hello);dial();
+    if(Date.now()-since>55000){const m=diagnose(r.ok(),false);since=0;me.emit('error',{type:'peer-unavailable',message:m});alarm(m);c.end()}},1500);
+   conns.push(c);return c;
+  };
+  me.destroy=()=>{if(me.destroyed)return;me.destroyed=true;me.open=false;conns.forEach(c=>c.close());me.emit('close')};
+ }
+ return me;
+}
+window.Peer=Hybrid;
+/* Modo Firebase: vigila la señal y fuerza la reconexión */
+let fbSeen=null,fbDown=0,fbLost=false;
+setInterval(()=>{try{
+ if(typeof _fbDb==='undefined'||!_fbDb)return;
+ if(fbSeen!==_fbDb){fbSeen=_fbDb;_fbDb.ref('.info/connected').on('value',v=>{if(v.val()){if(fbLost)note('✅ Reconectado');fbDown=0;fbLost=false}else fbDown=fbDown||Date.now()});return}
+ if(!_fbActive||!fbDown||Date.now()-fbDown<5000)return;
+ if(!fbLost){fbLost=true;note('📶 Reconectando…')}_fbDb.goOnline();
+ if(Date.now()-fbDown>120000){fbDown=Date.now();alarm(diagnose(false,true))}
+}catch(e){klog('firebase',e)}},3000);
+function host(){
+ const p=port(),key=$('kd-key').value;if(!p)return say('El puerto va de 1024 a 65535.');
+ if(!prep('host'))return;
+ const tmp=onlinePeer={direct:true,destroy(){this.destroyed=true}};
+ lobby(true,'CONEXIÓN DIRECTA');const code=$('lobby-code-display'),status=m=>{$('lobby-status-txt').textContent=m};code.textContent='···';status('Preparando sala...');
+ (async()=>{
+  let ip='';try{ip=(await(await fetch('https://api.ipify.org',{signal:AbortSignal.timeout&&AbortSignal.timeout(6000)})).text()).trim()}catch(e){klog('sin IP pública',e)}
+  if(tmp.destroyed||onlinePeer!==tmp)return;
+  const room=/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)?ip+':'+p:'K'+rid().slice(0,5).toUpperCase();
+  const peer=onlinePeer=Hybrid(room,{port:p,key}),kill=peer.destroy;peer.direct=true;peer.destroy=()=>{code.style.cssText='';kill()};
+  code.style.cssText='font-size:22px;letter-spacing:1px';code.textContent=room;
+  peer.on('open',()=>status('Sala lista. Esperando jugador...'));
+  peer.on('connection',c=>{onlineConn=c;setupConnHandlers(c);$('lobby-dot').className='lobby-dot green';status('✅ Rival conectado');
+   c.on('close',()=>{if(onlineConn===c){onlineConn=null;status('El rival se desconectó. Esperando...')}});
+   setTimeout(()=>send({type:'CONNECTED',hostName:onlineProfile.name,hostEmoji:onlineProfile.emoji}),300)});
+ })();
 }
 function join(){
- const ip=$('kd-ip').value.trim(),p=port(),key=$('kd-key').value;
- if(!ip||/[\s\/]/.test(ip)||!p)return say('Revisa la IP y el puerto.');
+ let ip=$('kd-ip').value.trim(),p=port();const key=$('kd-key').value,m=ip.match(/^([^:]+):(\d+)$/);if(m){ip=m[1];p=+m[2]}
+ if(!ip||/[\s\/]/.test(ip)||!p)return say('Revisa la IP o el código, y el puerto.');
  if(!prep('guest'))return;
- let ws,c=null,done=false;
- const fail=m=>{if(done)return;done=true;clearTimeout(tm);say(m);try{ws.close()}catch(e){}};
- try{ws=new WebSocket('ws://'+(ip.includes(':')?'['+ip+']':ip)+':'+p)}catch(e){return say('Dirección no válida, o el navegador bloquea ws:// en páginas https.')}
- const tm=setTimeout(()=>fail('Tiempo agotado. Revisa IP, puerto, reenvío de puertos o CGNAT del anfitrión.'),12000);
- onlinePeer=emitter({direct:true,open:true,id:ip+':'+p,destroy(){done=true;clearTimeout(tm);if(c)c.close();else ws.close()}});
- say('Conectando...');
- ws.onopen=()=>{say('Esperando autorización del anfitrión...');ws.send(JSON.stringify({_hi:1,key}))};
- ws.onmessage=e=>{
-  if(c)return c.recv(e.data);
-  let d;try{d=JSON.parse(e.data)}catch(x){return}
-  if(d._no)return fail(d._no);
-  if(d._ok){done=true;clearTimeout(tm);c=link(s=>ws.send(s),()=>ws.close());onlineConn=c;setupConnHandlers(c);say('');lobby(false,'UNIRSE POR IP');$('lobby-status-guest').textContent='Conexión establecida'}
- };
- ws.onclose=()=>{if(c)c.drop();else fail('No se pudo conectar con el anfitrión.')};
+ const isIp=/^\d{1,3}(\.\d{1,3}){3}$/.test(ip),peer=onlinePeer=Hybrid(null,{key,url:isIp?'ws://'+ip+':'+p:null});peer.direct=true;
+ say('Conectando por todas las vías...');
+ peer.on('error',e=>say(e.message));
+ const c=peer.connect(isIp?ip+':'+p:ip.toUpperCase());
+ c.on('open',()=>{onlineConn=c;setupConnHandlers(c);say('');lobby(false,'UNIRSE POR IP');$('lobby-status-guest').textContent='Conexión establecida'});
 }
 const panel=$('online-panel-modo'),grid=panel.querySelector('.pvp-card-grid');
 const hub=document.createElement('div');hub.className='kh';
@@ -17859,11 +17983,11 @@ const kd=document.createElement('div');kd.id='kd';kd.hidden=true;
 kd.innerHTML=`<div class="kd-in"><button type="button" class="kd-back">← Atrás</button><h2>Conexión directa</h2>
 <label>Tu nombre<input id="kd-name" maxlength="20"></label>
 <div class="kd-tabs"><button type="button" data-t="h" class="on">Crear partida</button><button type="button" data-t="j">Unirse</button></div>
-<label id="kd-ipl" hidden>IP del anfitrión<input id="kd-ip" placeholder="181.0.0.1" autocapitalize="off"></label>
+<label id="kd-ipl" hidden>IP o código del anfitrión<input id="kd-ip" placeholder="181.0.0.1" autocapitalize="off"></label>
 <label>Puerto<input id="kd-port" type="number" inputmode="numeric" value="7777"></label>
 <label>Contraseña (opcional)<input id="kd-key" maxlength="30" autocomplete="off"></label>
 <button type="button" id="kd-go">Crear partida</button><p id="kd-st" role="status"></p>
-<details><summary>¿No conecta desde otro país?</summary><p>El anfitrión debe reenviar el puerto TCP en su router hacia su teléfono. Con datos móviles o CGNAT no entran conexiones: que aloje el otro jugador, o usen los dos Tailscale y pongan la IP 100.x del anfitrión.</p></details></div>`;
+<details><summary>¿Cómo conectar desde otro país?</summary><p>El anfitrión toca «Crear partida» y te pasa la IP o el código que aparece. No hace falta abrir puertos: si la vía directa falla, se conecta sola por internet. Ambos necesitan la misma versión de la app.</p></details></div>`;
 document.body.appendChild(kd);
 let tab='h';
 const show=m=>{hub.hidden=!!m;$('pvp-local-action').style.display=m==='local'?'block':'none';$('pvp-internet-room').style.display=m==='internet'?'block':'none';back.hidden=!m};
