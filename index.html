@@ -17696,5 +17696,59 @@ else if(o?.c&&(o.c.curHp<=0||![...(p.hand||[]),...(p.deck||[])].some(c=>key(c)==
 <script>
 (()=>{const m=window.showModal;window.showModal=function(t){const r=m.apply(this,arguments);if(t==='Cancelar partida')document.querySelectorAll('button').forEach(b=>{if(b.textContent.trim()==='Eliminar'&&b.getClientRects().length)b.textContent='Salir'});return r}})();
 </script>
+<style id="pm-v40">
+:is(#setup-screen,#ai-screen,#lobby-screen) .topbar{gap:10px;border-bottom:2px solid #f5c16c66;box-shadow:0 8px 20px #0006}
+.pm-head{width:100%;display:flex;justify-content:space-between;align-items:center;min-height:50px;padding:0 16px;border:1px solid var(--card-border);border-radius:18px 18px 0 0;background:linear-gradient(#ffffff12,#ffffff05),var(--bg2);color:#f5c16c;font:400 20px 'Bebas Neue',sans-serif;letter-spacing:2px;cursor:pointer}
+.pm-head i{font-style:normal;transition:transform .2s}.pm-head.closed{border-radius:18px}.pm-head.closed i{transform:rotate(-90deg)}
+.pm-head+.pm-body{margin-top:0!important;padding:12px!important;border:1px solid var(--card-border)!important;border-top:0!important;border-radius:0 0 18px 18px!important;background:var(--bg2)}
+.pm-closed,.pm-head:has(+.pm-body[style*="display: none"]){display:none!important}
+.pm-tool{width:100%;min-height:44px;margin:10px 0;border:1px solid #f5c16c66;border-radius:14px;background:var(--bg3);color:var(--text);font-weight:800}
+:is(#setup-screen,#ai-screen,#lobby-screen) :has(>.hcard){display:grid!important;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;overflow:visible!important;padding:4px 2px}
+:is(#setup-screen,#ai-screen,#lobby-screen) .hcard{width:auto!important;min-width:0!important;margin:0!important;border-radius:16px;box-shadow:0 5px 0 #0006;transition:transform .12s}
+.hcard:active{transform:scale(.95)}
+#ai-panel-mazo .pick-info{font-size:15px;border:1px solid #f5c16c55}
+#lobby-screen .setup-step-pill{padding:9px 12px;border-radius:99px;font-weight:900}
+:is(#setup-screen,#ai-screen,#lobby-screen) .srow{padding:12px;margin:0 0 8px;border-radius:14px;background:var(--bg3)}
+#ai-screen #ai-start-btn,#ai-screen #ai-start-btn-config,#setup-screen #start-btn,#lobby-screen :is(#lobby-start-btn,#online-ready-btn){min-height:58px;border:0!important;border-radius:18px!important;background:linear-gradient(#ffd98a,#eb9d1f)!important;color:#2a1a00!important;font:400 22px 'Bebas Neue',sans-serif!important;letter-spacing:2px;box-shadow:0 5px 0 #94600c,0 12px 24px #0008!important;text-shadow:none!important}
+#ai-screen #ai-start-btn{position:sticky;bottom:6px;z-index:6}
+:is(#ai-start-btn,#ai-start-btn-config,#start-btn,#online-ready-btn):active{transform:translateY(4px)}
+:is(#ai-start-btn,#start-btn,#online-ready-btn):disabled{filter:grayscale(.8) brightness(.7)}
+.pm-sheet{position:fixed;inset:0;z-index:99990;display:flex;align-items:flex-end;background:#000a}
+.pm-sheet>div{width:100%;max-height:80%;overflow:auto;padding:14px 16px calc(18px + env(safe-area-inset-bottom,0px));border-radius:24px 24px 0 0;border-top:2px solid #f5c16c;background:var(--bg2);animation:pmUp .2s}
+@keyframes pmUp{from{transform:translateY(100%)}}
+.pm-sheet h3{margin:0 0 12px;color:#f5c16c;font:400 22px 'Bebas Neue',sans-serif;letter-spacing:2px}
+.pm-sheet button{display:block;width:100%;min-height:50px;margin-top:8px;border:1px solid var(--card-border);border-radius:14px;background:var(--bg3);color:var(--text);font-weight:800;font-size:15px}
+#ai-screen #ai-start-btn{font-size:20px!important;letter-spacing:1px;padding:0 8px;white-space:nowrap}
+</style>
+<script id="pm-js">
+(()=>{
+const shut=new Set(),$=i=>document.getElementById(i),mk=(t,c,x)=>{const e=document.createElement(t);e.className=c||'';if(x)e.textContent=x;if(t==='button')e.type='button';return e};
+function fold(n,title){if(!n||n.dataset.pm||!n.textContent.trim())return;n.dataset.pm=1;n.classList.add('pm-body');
+const h=mk('button','pm-head');h.innerHTML=`<span>${title}</span><i>▾</i>`;
+const set=c=>{n.classList.toggle('pm-closed',c);h.classList.toggle('closed',c);c?shut.add(title):shut.delete(title)};
+h.onclick=()=>set(!shut.has(title));n.before(h);set(shut.has(title))}
+function sheet(title,items){const o=mk('div','pm-sheet'),p=o.appendChild(mk('div'));p.appendChild(mk('h3','',title));
+for(const[t,f]of[...items,['Cerrar']]){const b=p.appendChild(mk('button','',t));b.onclick=()=>{o.remove();f&&f()}}
+o.onclick=e=>{if(e.target===o)o.remove()};document.body.appendChild(o)}
+const cards=l=>[...l.querySelectorAll(':scope>.hcard')];
+function clear(l){if(l.id==='ai-pick-list')clearAiPick();else if(/^setup-list[12]$/.test(l.id))clearPickAll('p'+l.id.slice(-1));else l.closest('.online-setup-sec')?.querySelector('[onclick*="lear"]')?.click()}
+function pick(l,n,rand){clear(l);const x=cards(l).map((_,i)=>i);if(rand)x.sort(()=>Math.random()-.5);x.slice(0,n).forEach(i=>cards(l)[i]?.click())}
+function enhance(){
+const cfg=$('ai-panel-config');if(cfg){const b=[...cfg.children].filter(e=>!e.matches('.pm-head,#ai-nightmare-warn'));fold(b[0],'Tu bando y cartas');fold(b[1],'Dificultad')}
+fold(document.querySelector('#setup-screen .name-inputs'),'Jugadores');
+document.querySelectorAll('#setup-screen .setup-sec').forEach((e,i)=>fold(e,'Mazo del jugador '+(i+1)));
+fold($('online-rules-step-host'),'Reglas de la partida');fold($('online-rules-panel'),'Ajustes de sala');
+for(const id of['setup-screen','ai-screen','lobby-screen']){const sc=$(id);if(!sc)continue;
+sc.querySelectorAll('.hcard').forEach(c=>{const l=c.parentNode;if(l.dataset.pm2)return;l.dataset.pm2=1;const b=mk('button','pm-tool','⋯ Opciones de mazo');
+b.onclick=()=>sheet('Opciones de mazo',[['🎲 Mazo al azar',()=>pick(l,5,true)],['✅ Elegir las primeras 10',()=>pick(l,10)],['🧹 Quitar selección',()=>clear(l)]]);l.before(b)});
+const bar=sc.querySelector('.topbar');if(bar&&!bar.querySelector('.pm-menu')){const m=mk('button','tbtn pm-menu','☰');bar.appendChild(m);
+m.onclick=()=>{const all=c=>()=>sc.querySelectorAll('.pm-head').forEach(h=>{if(h.classList.contains('closed')!==c)h.click()});
+sheet('Menú de partida',[['▴ Plegar todo',all(true)],['▾ Desplegar todo',all(false)],...(id==='lobby-screen'?[]:[['📖 Ver reglas',()=>nav('rules-screen')],['🃏 Mis cartas',()=>nav('cards-screen')],['⚙️ Ajustes',()=>nav('settings-screen')]])])}}}}
+const sync=()=>document.querySelectorAll('.pm-head').forEach(h=>{const n=h.nextElementSibling;if(!n)return;const v=n.style.display==='none'||![...n.children].some(c=>getComputedStyle(c).display!=='none')?'none':'';if(h.style.display!==v)h.style.display=v});
+let q=0;const ob=new MutationObserver(()=>{if(!q)q=requestAnimationFrame(()=>{q=0;enhance();sync()})});
+for(const id of['setup-screen','ai-screen','lobby-screen'])$(id)&&ob.observe($(id),{childList:true,subtree:true,attributes:true,attributeFilter:['class','style']});
+enhance();sync();
+})();
+</script>
 </body>
 </html>
