@@ -17670,5 +17670,31 @@ if(f){if(o&&(!o.c||key(f)!==key(o.c))){if(o.c&&o.c.curHp<=0)die(pk,o.c);else SFX
 else if(o?.c&&(o.c.curHp<=0||![...(p.hand||[]),...(p.deck||[])].some(c=>key(c)===key(o.c)))){die(pk,o.c);prev[pk]={c:null}}}},120);
 })();
 </script>
+<style id="mini-v39">
+#battle-screen:not(.active){display:none!important}
+#battle-screen,#battle-screen.turn-nightmare{background:var(--bg)!important}
+#battle-screen .battle-header{background:none!important;border:0!important;box-shadow:none!important}
+#battle-screen #turn-big{color:var(--text3)!important;font-size:12px!important;letter-spacing:3px;text-shadow:none!important;animation:none!important}
+#battle-screen #turn-sub{color:var(--text)!important;font-size:15px!important;text-shadow:none!important}
+#battle-screen #k-turnbar{display:none!important}
+#battle-screen .pa-player-bar{background:rgba(255,255,255,.04)!important;border:1px solid transparent!important;box-shadow:none!important;border-radius:14px!important;animation:none!important}
+#battle-screen .pa-player-bar.is-active{border-color:rgba(255,255,255,.2)!important}
+#battle-screen .pa-player-name{color:var(--text2)!important;text-shadow:none!important}
+#battle-screen .fighter,#battle-screen .fighter.is-active{background:none!important;border:0!important;box-shadow:none!important;animation:none!important}
+#battle-screen .fighter::before,#battle-screen .fighter::after,#battle-screen .hpbar-wrap::after{display:none!important}
+#battle-screen .f-lbl,#battle-screen .f-lbl *{color:var(--text2)!important;text-shadow:none!important;box-shadow:none!important;border-color:transparent!important}
+#battle-screen .hpbar-wrap{height:6px!important;min-height:0!important;margin-top:8px!important;border:0!important;border-radius:99px!important;background:rgba(255,255,255,.1)!important;box-shadow:none!important;overflow:hidden;animation:none!important}
+#battle-screen .hpbar{background:#7fd1a0!important;box-shadow:none!important;border-radius:99px!important}
+#battle-screen .hpbar::before,#battle-screen .hpbar::after{display:none!important}
+#battle-screen .hpbar-wrap.low .hpbar{background:#e07a74!important}
+#battle-screen .hp-txt{font-size:14px!important;font-weight:700!important;color:var(--text)!important;text-shadow:none!important}
+#battle-screen .arena>div:not(.fighter){opacity:.4}#battle-screen .arena>div:not(.fighter) *{background:none!important;border:0!important;box-shadow:none!important}
+#battle-screen .fighter .kard{border:1px solid rgba(255,255,255,.16)!important;box-shadow:none!important;animation:none!important}
+#battle-screen .fighter .kard [class*=k-stat]{border:0!important;background:rgba(255,255,255,.07)!important;box-shadow:none!important}
+#battle-screen .fighter .kard [class*=k-stat] *{color:var(--text)!important;text-shadow:none!important}
+</style>
+<script>
+(()=>{const m=window.showModal;window.showModal=function(t){const r=m.apply(this,arguments);if(t==='Cancelar partida')document.querySelectorAll('button').forEach(b=>{if(b.textContent.trim()==='Eliminar'&&b.getClientRects().length)b.textContent='Salir'});return r}})();
+</script>
 </body>
 </html>
