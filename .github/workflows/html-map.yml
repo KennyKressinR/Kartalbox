@@ -1,54 +1,1057 @@
-name: Update HTML Map
+
+name: Update HTML Intelligence Map
 
 on:
   push:
-    branches: [ main ]
     paths:
       - 'index.html'
+      - '**/*.js'
+      - '**/*.mjs'
+      - '**/*.css'
+      - '**/*.json'
+      - '**/*.svg'
+      - '**/*.png'
+      - '**/*.jpg'
+      - '**/*.jpeg'
+      - '**/*.webp'
+      - '**/*.mp3'
+      - '**/*.wav'
+      - '**/*.ogg'
+      - '**/*.woff'
+      - '**/*.woff2'
+      - '.github/workflows/html-map.yml'
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: html-intelligence-map
+  cancel-in-progress: true
+
 jobs:
   build-map:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout repo
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Generate html_map.txt
+      - name: Generate intelligence map
         run: |
-          python3 - << 'EOF'
-          import re, os
+          python3 - <<'PY'
+          import os
+          import re
+          import json
+          import hashlib
           from pathlib import Path
+          from collections import Counter, defaultdict
+          from html.parser import HTMLParser
+          from urllib.parse import urlparse
 
-          html = Path("index.html").read_text(encoding="utf-8", errors="replace")
-          lines = html.splitlines()
-          scripts = re.findall(r"<script\b[^>]*>", html, flags=re.I)
-          styles = re.findall(r"<style\b[^>]*>", html, flags=re.I)
-          ids = re.findall(r'\bid=["\']([^"\']+)["\']', html, flags=re.I)
-          funcs = re.findall(r'(?:function\s+([A-Za-z0-9_$]+)|(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?\()', html)
-          events = re.findall(r'addEventListener\(\s*["\']([^"\']+)["\']', html)
-          sounds = re.findall(r'Sounds/[^"\'\s)]+', html, flags=re.I)
-          func_names = sorted({a or b for a, b in funcs})
-          sha = os.environ.get("GITHUB_SHA", "")[:8]
+          ROOT = Path(".").resolve()
+          TARGET = ROOT / "index.html"
+          OUTPUT = ROOT / "html_map.txt"
 
-          out = [
-              f"Commit: {sha} | Lines: {len(lines)} | Bytes: {len(html.encode('utf-8'))}",
-              f"Style blocks: {len(styles)} | Script tags: {len(scripts)}",
-              f"IDs ({len(set(ids))}): " + ", ".join(sorted(set(ids))[:120]),
-              f"Functions ({len(func_names)}): " + ", ".join(func_names[:120]),
-              f"Events ({len(set(events))}): " + ", ".join(sorted(set(events))),
-              f"Sound refs ({len(set(sounds))}): " + ", ".join(sorted(set(sounds))[:80]),
+          MAX_FILES = 150
+          MAX_FILE_SIZE = 2_000_000
+          MAX_ITEMS = 500
+          MAX_TEXT = 350
+
+          if not TARGET.exists():
+              raise SystemExit("ERROR: No se encontró index.html en la raíz.")
+
+          def read_file(path):
+              try:
+                  if path.stat().st_size > MAX_FILE_SIZE:
+                      return None
+                  return path.read_text(encoding="utf-8", errors="replace")
+              except Exception:
+                  return None
+
+          def relative(path):
+              try:
+                  return str(path.relative_to(ROOT))
+              except Exception:
+                  return str(path)
+
+          def line_at(text, position):
+              return text.count("\n", 0, position) + 1
+
+          def clean(value):
+              return re.sub(r"\s+", " ", str(value or "")).strip()
+
+          def section(title):
+              return "\n" + "=" * 88 + "\n" + title.upper() + "\n" + "=" * 88 + "\n"
+
+          def numbered(items, limit=MAX_ITEMS):
+              result = []
+              for item in items[:limit]:
+                  result.append("- " + str(item))
+              if len(items) > limit:
+                  result.append(f"- ... {len(items) - limit} elementos adicionales omitidos.")
+              return result
+
+          # --------------------------------------------------
+          # HTML PARSER
+          # --------------------------------------------------
+
+          class ProjectParser(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=True)
+                  self.elements = []
+                  self.ids = []
+                  self.classes = Counter()
+                  self.tags = Counter()
+                  self.scripts = []
+                  self.stylesheets = []
+                  self.inline_events = []
+                  self.forms = []
+                  self.controls = []
+                  self.assets = []
+                  self.links = []
+                  self.stack = []
+                  self.current_form = None
+                  self.title = ""
+                  self.headings = []
+                  self.text_samples = []
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  line = self.getpos()[0]
+                  self.tags[tag] += 1
+
+                  element = {
+                      "tag": tag,
+                      "line": line,
+                      "id": attrs.get("id", ""),
+                      "classes": clean(attrs.get("class", "")).split(),
+                      "type": attrs.get("type", ""),
+                      "name": attrs.get("name", ""),
+                      "role": attrs.get("role", ""),
+                      "text": "",
+                      "attrs": attrs
+                  }
+
+                  self.elements.append(element)
+
+                  if element["id"]:
+                      self.ids.append((element["id"], line, tag))
+
+                  for cls in element["classes"]:
+                      self.classes[cls] += 1
+
+                  if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+                      self.headings.append((tag, line))
+
+                  if tag == "script":
+                      self.scripts.append({
+                          "line": line,
+                          "src": attrs.get("src", ""),
+                          "type": attrs.get("type", ""),
+                          "inline": not bool(attrs.get("src"))
+                      })
+
+                  if tag == "link" and "stylesheet" in attrs.get("rel", "").lower():
+                      self.stylesheets.append({
+                          "line": line,
+                          "href": attrs.get("href", "")
+                      })
+
+                  if tag in ("img", "audio", "video", "source", "iframe", "track"):
+                      for key in ("src", "poster"):
+                          if attrs.get(key):
+                              self.assets.append((tag, key, attrs[key], line))
+
+                  if tag in ("a", "area") and attrs.get("href"):
+                      self.links.append((attrs["href"], line))
+
+                  if tag == "form":
+                      self.current_form = {
+                          "line": line,
+                          "id": attrs.get("id", ""),
+                          "method": attrs.get("method", "get"),
+                          "action": attrs.get("action", ""),
+                          "fields": []
+                      }
+                      self.forms.append(self.current_form)
+
+                  if tag in ("input", "textarea", "select", "button"):
+                      control = {
+                          "tag": tag,
+                          "line": line,
+                          "id": attrs.get("id", ""),
+                          "type": attrs.get("type", ""),
+                          "name": attrs.get("name", ""),
+                          "text": attrs.get("aria-label", attrs.get("placeholder", ""))
+                      }
+                      self.controls.append(control)
+                      if self.current_form is not None:
+                          self.current_form["fields"].append(control)
+
+                  for key, value in attrs.items():
+                      if key.lower().startswith("on"):
+                          self.inline_events.append(
+                              (key, value[:MAX_TEXT], tag, line)
+                          )
+
+                  if tag not in ("area", "base", "br", "col", "embed",
+                                 "hr", "img", "input", "link", "meta",
+                                 "param", "source", "track", "wbr"):
+                      self.stack.append(element)
+
+              def handle_data(self, data):
+                  value = clean(data)
+                  if not value:
+                      return
+
+                  if self.stack:
+                      current = self.stack[-1]
+                      if len(current["text"]) < MAX_TEXT:
+                          current["text"] += " " + value
+
+                  if len(self.text_samples) < 100:
+                      self.text_samples.append(value[:100])
+
+              def handle_endtag(self, tag):
+                  for i in range(len(self.stack) - 1, -1, -1):
+                      if self.stack[i]["tag"] == tag:
+                          del self.stack[i:]
+                          break
+
+                  if tag == "form":
+                      self.current_form = None
+
+          html = read_file(TARGET)
+          if html is None:
+              raise SystemExit("ERROR: No se pudo leer index.html.")
+
+          parser = ProjectParser()
+          parser.feed(html)
+
+          # --------------------------------------------------
+          # FILE COLLECTION AND DEPENDENCIES
+          # --------------------------------------------------
+
+          sources = {}
+          file_queue = []
+          visited = set()
+          missing = []
+          external = set()
+          dependencies = []
+
+          def resolve_local(value, origin):
+              value = value.split("#")[0].split("?")[0].strip()
+              if not value or value.startswith(("data:", "blob:", "javascript:", "mailto:", "tel:")):
+                  return None
+
+              parsed = urlparse(value)
+              if parsed.scheme or parsed.netloc or value.startswith("//"):
+                  external.add(value)
+                  return None
+
+              try:
+                  if value.startswith("/"):
+                      candidate = ROOT / value.lstrip("/")
+                  else:
+                      candidate = origin.parent / value
+
+                  candidate = candidate.resolve()
+                  candidate.relative_to(ROOT)
+                  return candidate
+              except Exception:
+                  return None
+
+          sources[TARGET] = html
+
+          for item in parser.scripts:
+              if item["src"]:
+                  file_queue.append((item["src"], TARGET, item["line"], "script"))
+
+          for item in parser.stylesheets:
+              if item["href"]:
+                  file_queue.append((item["href"], TARGET, item["line"], "stylesheet"))
+
+          for tag, attr, value, line in parser.assets:
+              file_queue.append((value, TARGET, line, "asset"))
+
+          processed_count = 0
+
+          while file_queue and processed_count < MAX_FILES:
+              value, origin, line, kind = file_queue.pop(0)
+
+              candidate = resolve_local(value, origin)
+
+              if candidate is None:
+                  if value.startswith(("http://", "https://", "//")):
+                      dependencies.append((kind, value, "EXTERNAL", line))
+                  continue
+
+              if not candidate.exists():
+                  missing.append((relative(candidate), relative(origin), line))
+                  continue
+
+              dependencies.append((kind, relative(candidate), "LOCAL", line))
+
+              if candidate in visited:
+                  continue
+
+              visited.add(candidate)
+              content = read_file(candidate)
+
+              if content is None:
+                  continue
+
+              sources[candidate] = content
+              processed_count += 1
+
+              # JavaScript imports and requires
+              if candidate.suffix.lower() in (".js", ".mjs"):
+                  patterns = [
+                      r'import\s+(?:.*?\s+from\s+)?["\']([^"\']+)["\']',
+                      r'import\s*\(\s*["\']([^"\']+)["\']\s*\)',
+                      r'export\s+.*?\s+from\s+["\']([^"\']+)["\']',
+                      r'require\s*\(\s*["\']([^"\']+)["\']\s*\)'
+                  ]
+
+                  for pattern in patterns:
+                      for match in re.finditer(pattern, content):
+                          file_queue.append((
+                              match.group(1), candidate,
+                              line_at(content, match.start()), "import"
+                          ))
+
+              # CSS imports and url() resources
+              if candidate.suffix.lower() == ".css":
+                  for match in re.finditer(
+                      r'@import\s+(?:url\()?["\']?([^"\')\s;]+)',
+                      content, re.I
+                  ):
+                      file_queue.append((
+                          match.group(1), candidate,
+                          line_at(content, match.start()), "css-import"
+                      ))
+
+                  for match in re.finditer(
+                      r'url\(\s*["\']?([^"\')]+)',
+                      content, re.I
+                  ):
+                      file_queue.append((
+                          match.group(1), candidate,
+                          line_at(content, match.start()), "css-resource"
+                      ))
+
+          # --------------------------------------------------
+          # SOURCE ANALYSIS
+          # --------------------------------------------------
+
+          functions = []
+          events = []
+          storage = []
+          network = []
+          css_selectors = []
+          css_variables = []
+          media_queries = []
+          animations = []
+          js_classes = []
+          function_names = set()
+          function_calls = defaultdict(set)
+          diagnostics = []
+          script_sources = []
+          style_sources = []
+
+          function_patterns = [
+              re.compile(
+                  r'\bfunction\s+([A-Za-z_$][\w$]*)\s*\('
+              ),
+              re.compile(
+                  r'\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*'
+                  r'(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|'
+                  r'[A-Za-z_$][\w$]*\s*=>)'
+              ),
+              re.compile(
+                  r'\b([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*\{'
+              )
           ]
 
-          Path("html_map.txt").write_text("\n".join(out), encoding="utf-8")
-          EOF
+          for path, content in sources.items():
+              suffix = path.suffix.lower()
+              filename = relative(path)
 
-      - name: Commit and push html_map.txt
+              if suffix in (".js", ".mjs"):
+                  script_sources.append((filename, content, 1))
+
+              if suffix == ".css":
+                  style_sources.append((filename, content, 1))
+
+              if suffix not in (".js", ".mjs", ".css"):
+                  continue
+
+              if suffix in (".js", ".mjs"):
+                  local_names = set()
+
+                  for pattern in function_patterns:
+                      for match in pattern.finditer(content):
+                          name = match.group(1)
+                          if name not in ("if", "for", "while", "switch",
+                                          "catch", "function"):
+                              local_names.add(name)
+                              function_names.add(name)
+                              functions.append(
+                                  (name, filename, line_at(content, match.start()))
+                              )
+
+                  for match in re.finditer(
+                      r'\baddEventListener\s*\(\s*["\']([^"\']+)',
+                      content
+                  ):
+                      events.append((
+                          match.group(1), filename,
+                          line_at(content, match.start()), "addEventListener"
+                      ))
+
+                  for match in re.finditer(
+                      r'\bon(click|change|input|submit|load|keydown|keyup|'
+                      r'mousedown|mouseup|touchstart|touchend|pointerdown)'
+                      r'\s*=\s*',
+                      content, re.I
+                  ):
+                      events.append((
+                          match.group(1), filename,
+                          line_at(content, match.start()), "inline"
+                      ))
+
+                  for keyword in (
+                      "localStorage", "sessionStorage", "indexedDB",
+                      "document.cookie", "caches.open"
+                  ):
+                      for match in re.finditer(re.escape(keyword), content):
+                          storage.append((
+                              keyword, filename,
+                              line_at(content, match.start())
+                          ))
+
+                  for keyword in (
+                      "fetch(", "XMLHttpRequest", "WebSocket",
+                      "EventSource", "RTCPeerConnection",
+                      "navigator.sendBeacon"
+                  ):
+                      for match in re.finditer(re.escape(keyword), content):
+                          network.append((
+                              keyword, filename,
+                              line_at(content, match.start())
+                          ))
+
+                  for name in local_names:
+                      pattern = r'\b' + re.escape(name) + r'\s*\('
+                      for match in re.finditer(pattern, content):
+                          if not any(
+                              f[0] == name and
+                              abs(f[2] - line_at(content, match.start())) < 1
+                              for f in functions
+                          ):
+                              function_calls[name].add(
+                                  line_at(content, match.start())
+                              )
+
+                  for match in re.finditer(
+                      r'\bclass\s+([A-Za-z_$][\w$]*)', content
+                  ):
+                      js_classes.append((
+                          match.group(1), filename,
+                          line_at(content, match.start())
+                      ))
+
+              if suffix == ".css":
+                  for match in re.finditer(r'([^{}]+)\{', content):
+                      selector = clean(match.group(1))
+                      if selector and not selector.startswith("@"):
+                          css_selectors.append((
+                              selector[:180], filename,
+                              line_at(content, match.start())
+                          ))
+
+                  for match in re.finditer(
+                      r'(--[A-Za-z0-9_-]+)\s*:\s*([^;}{]+)',
+                      content
+                  ):
+                      css_variables.append((
+                          match.group(1), clean(match.group(2))[:100],
+                          filename, line_at(content, match.start())
+                      ))
+
+                  for match in re.finditer(
+                      r'@media\s+([^{]+)', content, re.I
+                  ):
+                      media_queries.append((
+                          clean(match.group(1)), filename,
+                          line_at(content, match.start())
+                      ))
+
+                  for match in re.finditer(
+                      r'@keyframes\s+([A-Za-z0-9_-]+)', content, re.I
+                  ):
+                      animations.append((
+                          match.group(1), filename,
+                          line_at(content, match.start())
+                      ))
+
+          # Inline JavaScript and CSS from index.html
+          for match in re.finditer(
+              r'<script\b([^>]*)>(.*?)</script\s*>',
+              html, re.I | re.S
+          ):
+              attrs = match.group(1)
+              code = match.group(2)
+              if re.search(r'\bsrc\s*=', attrs, re.I):
+                  continue
+              if not code.strip():
+                  continue
+
+              start_line = line_at(html, match.start(2))
+              script_sources.append(("index.html (inline)", code, start_line))
+
+          for match in re.finditer(
+              r'<style\b[^>]*>(.*?)</style\s*>',
+              html, re.I | re.S
+          ):
+              code = match.group(1)
+              if code.strip():
+                  style_sources.append((
+                      "index.html (inline CSS)", code,
+                      line_at(html, match.start(1))
+                  ))
+
+          # Analyze embedded code with original line offsets
+          for filename, code, offset in script_sources:
+              for pattern in function_patterns:
+                  for match in pattern.finditer(code):
+                      name = match.group(1)
+                      if name in ("if", "for", "while", "switch", "catch"):
+                          continue
+                      functions.append((
+                          name, filename,
+                          offset + line_at(code, match.start()) - 1
+                      ))
+                      function_names.add(name)
+
+              for match in re.finditer(
+                  r'\baddEventListener\s*\(\s*["\']([^"\']+)',
+                  code
+              ):
+                  events.append((
+                      match.group(1), filename,
+                      offset + line_at(code, match.start()) - 1,
+                      "addEventListener"
+                  ))
+
+              for keyword in (
+                  "localStorage", "sessionStorage", "indexedDB",
+                  "document.cookie", "caches.open"
+              ):
+                  for match in re.finditer(re.escape(keyword), code):
+                      storage.append((
+                          keyword, filename,
+                          offset + line_at(code, match.start()) - 1
+                      ))
+
+              for keyword in (
+                  "fetch(", "XMLHttpRequest", "WebSocket",
+                  "EventSource", "RTCPeerConnection",
+                  "navigator.sendBeacon"
+              ):
+                  for match in re.finditer(re.escape(keyword), code):
+                      network.append((
+                          keyword, filename,
+                          offset + line_at(code, match.start()) - 1
+                      ))
+
+          for filename, code, offset in style_sources:
+              for match in re.finditer(r'([^{}]+)\{', code):
+                  selector = clean(match.group(1))
+                  if selector and not selector.startswith("@"):
+                      css_selectors.append((
+                          selector[:180], filename,
+                          offset + line_at(code, match.start()) - 1
+                      ))
+
+              for match in re.finditer(
+                  r'(--[A-Za-z0-9_-]+)\s*:\s*([^;}{]+)', code
+              ):
+                  css_variables.append((
+                      match.group(1), clean(match.group(2))[:100],
+                      filename, offset + line_at(code, match.start()) - 1
+                  ))
+
+              for match in re.finditer(r'@media\s+([^{]+)', code, re.I):
+                  media_queries.append((
+                      clean(match.group(1)), filename,
+                      offset + line_at(code, match.start()) - 1
+                  ))
+
+              for match in re.finditer(
+                  r'@keyframes\s+([A-Za-z0-9_-]+)', code, re.I
+              ):
+                  animations.append((
+                      match.group(1), filename,
+                      offset + line_at(code, match.start()) - 1
+                  ))
+
+          # --------------------------------------------------
+          # HTML DIAGNOSTICS
+          # --------------------------------------------------
+
+          id_groups = defaultdict(list)
+
+          for ident, line, tag in parser.ids:
+              id_groups[ident].append((line, tag))
+
+          for ident, locations in id_groups.items():
+              if len(locations) > 1:
+                  diagnostics.append(
+                      f"DUPLICATE ID: #{ident} appears at " +
+                      ", ".join(
+                          f"{tag}:{line}" for line, tag in locations
+                      )
+                  )
+
+          for path, origin, line in missing:
+              diagnostics.append(
+                  f"MISSING FILE: {path} referenced from {origin}:{line}"
+              )
+
+          known_ids = set(id_groups)
+
+          for href, line in parser.links:
+              if href.startswith("#") and href[1:] not in known_ids:
+                  diagnostics.append(
+                      f"UNRESOLVED ANCHOR: {href} at index.html:{line}"
+                  )
+
+          for element in parser.elements:
+              if element["tag"] == "img":
+                  if not element["attrs"].get("alt"):
+                      diagnostics.append(
+                          f"IMAGE WITHOUT ALT at line {element['line']}"
+                      )
+
+          # --------------------------------------------------
+          # COMPONENT INFERENCE
+          # --------------------------------------------------
+
+          components = []
+
+          for element in parser.elements:
+              tag = element["tag"]
+              ident = element["id"]
+              classes = element["classes"]
+              role = element["role"]
+              attrs = element["attrs"]
+              text_value = clean(element["text"])[:100]
+
+              clues = []
+              category = "Generic element"
+              confidence = "LOW"
+
+              if tag == "form":
+                  category, confidence = "Form", "HIGH"
+              elif tag == "canvas":
+                  category, confidence = "Canvas / drawing area", "HIGH"
+              elif tag == "nav":
+                  category, confidence = "Navigation", "HIGH"
+              elif tag == "header":
+                  category, confidence = "Header", "HIGH"
+              elif tag == "footer":
+                  category, confidence = "Footer", "HIGH"
+              elif tag == "main":
+                  category, confidence = "Main content", "HIGH"
+              elif tag == "dialog" or role == "dialog":
+                  category, confidence = "Dialog / modal", "HIGH"
+              elif tag == "button" or role == "button":
+                  category, confidence = "Interactive button", "HIGH"
+              elif tag in ("input", "select", "textarea"):
+                  category, confidence = "Input control", "HIGH"
+              elif tag == "aside":
+                  category, confidence = "Sidebar / complementary content", "HIGH"
+              elif tag == "section":
+                  category, confidence = "Content section", "MEDIUM"
+
+              naming = " ".join([ident] + classes).lower()
+
+              clues_map = [
+                  (("modal", "dialog", "popup"), "Modal / popup"),
+                  (("menu", "navigation", "navbar"), "Menu / navigation"),
+                  (("sidebar", "drawer"), "Sidebar / drawer"),
+                  (("tab",), "Tab / tab panel"),
+                  (("screen", "page", "view"), "Screen / view"),
+                  (("game", "battle", "arena"), "Game area"),
+                  (("inventory", "items"), "Inventory"),
+                  (("settings", "config"), "Settings"),
+                  (("shop", "store"), "Shop / store"),
+                  (("chat", "message"), "Chat interface"),
+                  (("player", "character"), "Player / character"),
+                  (("card",), "Card component"),
+                  (("tooltip",), "Tooltip"),
+                  (("toast", "notification"), "Notification")
+              ]
+
+              for words, label in clues_map:
+                  if any(word in naming for word in words):
+                      if confidence == "LOW":
+                          category = label
+                          confidence = "MEDIUM"
+                          clues.append("Naming clue")
+                      break
+
+              if tag in ("div", "section", "article") and text_value:
+                  clues.append("Contains visible text")
+
+              if ident:
+                  clues.append("ID: #" + ident)
+
+              if classes:
+                  clues.append("Classes: " + ", ".join(classes[:5]))
+
+              if tag in ("div", "section", "article", "aside", "main",
+                         "nav", "header", "footer", "dialog", "canvas"):
+                  components.append({
+                      "category": category,
+                      "confidence": confidence,
+                      "tag": tag,
+                      "id": ident,
+                      "classes": classes,
+                      "line": element["line"],
+                      "text": text_value,
+                      "clues": clues
+                  })
+
+          # --------------------------------------------------
+          # OUTPUT
+          # --------------------------------------------------
+
+          sha = os.environ.get("GITHUB_SHA", "")[:12]
+          branch = os.environ.get("GITHUB_REF_NAME", "unknown")
+          total_bytes = sum(
+              len(content.encode("utf-8"))
+              for content in sources.values()
+          )
+
+          out = []
+
+          out += [
+              "PROJECT INTELLIGENCE MAP",
+              "Generated automatically by GitHub Actions.",
+              "",
+              f"PROJECT: {ROOT.name}",
+              f"BRANCH: {branch}",
+              f"COMMIT: {sha}",
+              f"MAIN FILE: index.html",
+              f"HTML LINES: {len(html.splitlines())}",
+              f"FILES ANALYZED: {len(sources)}",
+              f"TOTAL SOURCE SIZE: {total_bytes:,} bytes",
+              f"GENERATION: Automatic static analysis",
+              "",
+              "PURPOSE:",
+              "This document describes the project's structure, code,",
+              "interactions, dependencies and detected relationships.",
+              "Use it as a navigation guide before modifying source code.",
+              "",
+              "IMPORTANT:",
+              "This map is generated through static analysis.",
+              "Inferred relationships are not guaranteed runtime behavior.",
+              "Always verify the original source before making changes.",
+              ""
+          ]
+
+          out += section("01. PROJECT OVERVIEW")
+          out += [
+              f"HTML elements: {len(parser.elements)}",
+              f"Unique IDs: {len(id_groups)}",
+              f"CSS classes: {len(parser.classes)}",
+              f"Detected functions: {len(functions)}",
+              f"Detected event listeners: {len(events)}",
+              f"Forms: {len(parser.forms)}",
+              f"Controls: {len(parser.controls)}",
+              f"Assets: {len(parser.assets)}",
+              f"Local dependencies: {sum(1 for d in dependencies if d[2] == 'LOCAL')}",
+              f"External dependencies: {len(external)}",
+              f"Diagnostics: {len(diagnostics)}",
+              "",
+              "HTML TAG COUNTS:"
+          ]
+          out += numbered([
+              f"<{tag}>: {count}"
+              for tag, count in parser.tags.most_common()
+          ])
+
+          out += section("02. HTML STRUCTURE")
+          out += ["DOCUMENT HEADINGS:"]
+          out += numbered([
+              f"{tag.upper()} | index.html:{line}"
+              for tag, line in parser.headings
+          ])
+          out += ["", "IMPORTANT ELEMENTS:"]
+
+          for element in parser.elements:
+              if element["tag"] in (
+                  "html", "body", "main", "header", "footer",
+                  "nav", "aside", "section", "article", "dialog",
+                  "canvas", "form"
+              ):
+                  description = f"<{element['tag']}>"
+                  if element["id"]:
+                      description += f" #{element['id']}"
+                  if element["classes"]:
+                      description += " ." + ".".join(element["classes"][:5])
+                  if element["text"]:
+                      description += " | " + clean(element["text"])[:100]
+                  out.append(f"- index.html:{element['line']} | {description}")
+
+          out += ["", "ALL UNIQUE IDS:"]
+          out += numbered([
+              f"#{ident} | {tag} | index.html:{line}"
+              for ident, line, tag in parser.ids
+          ])
+
+          out += ["", "CSS CLASSES:"]
+          out += numbered([
+              f".{name} | used {count} time(s)"
+              for name, count in parser.classes.most_common()
+          ])
+
+          out += section("03. COMPONENT INVENTORY")
+          out += [
+              "Categories are inferred from semantic tags, attributes and naming.",
+              "Confidence indicates the strength of the evidence, not certainty.",
+              ""
+          ]
+
+          for item in components:
+              out.append(
+                  f"[{item['confidence']}] {item['category']} | "
+                  f"<{item['tag']}> | index.html:{item['line']}"
+              )
+              if item["id"]:
+                  out.append(f"  ID: #{item['id']}")
+              if item["classes"]:
+                  out.append(f"  Classes: {', '.join(item['classes'])}")
+              if item["text"]:
+                  out.append(f"  Text: {item['text']}")
+              if item["clues"]:
+                  out.append(f"  Evidence: {', '.join(item['clues'])}")
+
+          out += section("04. JAVASCRIPT FUNCTIONS")
+          seen_functions = set()
+
+          for name, filename, line in sorted(functions):
+              key = (name, filename, line)
+              if key in seen_functions:
+                  continue
+              seen_functions.add(key)
+              out.append(f"- {name}() | {filename}:{line}")
+
+          if not functions:
+              out.append("No functions detected.")
+
+          out += ["", "FUNCTION NAME INDEX:"]
+          out += numbered(sorted(function_names))
+
+          out += ["", "POSSIBLE FUNCTION REFERENCES:"]
+          out += [
+              f"- {name}() has detected call references near lines: " +
+              ", ".join(map(str, sorted(lines)[:20]))
+              for name, lines in sorted(function_calls.items())
+          ]
+
+          out += [
+              "",
+              "RELATIONSHIP LIMITATION:",
+              "Call references are heuristic. They do not prove execution order,",
+              "successful execution, or complete dependency relationships."
+          ]
+
+          out += section("05. EVENTS AND INTERACTIONS")
+          out += ["JAVASCRIPT EVENTS:"]
+
+          out += numbered([
+              f"{event} | {kind} | {filename}:{line}"
+              for event, filename, line, kind in events
+          ])
+
+          out += ["", "INLINE HTML EVENTS:"]
+
+          out += numbered([
+              f"{event}=\"{value}\" | <{tag}> | index.html:{line}"
+              for event, value, tag, line in parser.inline_events
+          ])
+
+          out += ["", "INTERACTIVE CONTROLS:"]
+
+          out += numbered([
+              f"<{c['tag']}> | type={c['type']} | "
+              f"id={c['id']} | name={c['name']} | "
+              f"{c['text']} | index.html:{c['line']}"
+              for c in parser.controls
+          ])
+
+          out += ["", "FORMS:"]
+
+          for form in parser.forms:
+              out.append(
+                  f"- Form at index.html:{form['line']} | "
+                  f"ID={form['id']} | method={form['method']} | "
+                  f"action={form['action']}"
+              )
+              for field in form["fields"]:
+                  out.append(
+                      f"  - {field['tag']} | {field['name']} | "
+                      f"{field['type']} | line {field['line']}"
+                  )
+
+          out += section("06. CSS ARCHITECTURE")
+          out += ["SELECTORS:"]
+
+          out += numbered([
+              f"{selector} | {filename}:{line}"
+              for selector, filename, line in css_selectors
+          ])
+
+          out += ["", "CSS VARIABLES:"]
+
+          out += numbered([
+              f"{name}: {value} | {filename}:{line}"
+              for name, value, filename, line in css_variables
+          ])
+
+          out += ["", "MEDIA QUERIES:"]
+
+          out += numbered([
+              f"{query} | {filename}:{line}"
+              for query, filename, line in media_queries
+          ])
+
+          out += ["", "CSS ANIMATIONS:"]
+
+          out += numbered([
+              f"@keyframes {name} | {filename}:{line}"
+              for name, filename, line in animations
+          ])
+
+          out += section("07. STORAGE AND DATA")
+          out += numbered([
+              f"{name} | {filename}:{line}"
+              for name, filename, line in storage
+          ])
+
+          if not storage:
+              out.append("No known browser storage references detected.")
+
+          out += section("08. NETWORK AND EXTERNAL SERVICES")
+          out += numbered([
+              f"{name} | {filename}:{line}"
+              for name, filename, line in network
+          ])
+
+          out += ["", "EXTERNAL URL REFERENCES:"]
+          out += numbered(sorted(external))
+
+          out += section("09. ASSETS AND DEPENDENCIES")
+          out += ["HTML ASSETS:"]
+
+          out += numbered([
+              f"<{tag}> {attr}={value} | index.html:{line}"
+              for tag, attr, value, line in parser.assets
+          ])
+
+          out += ["", "DEPENDENCY REFERENCES:"]
+
+          out += numbered([
+              f"{kind}: {value} | {status} | index.html:{line}"
+              if origin == TARGET else
+              f"{kind}: {value} | {status} | {relative(origin)}:{line}"
+              for kind, value, status, line in dependencies
+          ])
+
+          out += ["", "ANALYZED SOURCE FILES:"]
+
+          out += numbered([
+              f"{relative(path)} | {len(content.splitlines())} lines | "
+              f"{len(content.encode('utf-8'))} bytes"
+              for path, content in sources.items()
+          ])
+
+          out += section("10. NAVIGATION AND REFERENCES")
+          out += ["LINKS:"]
+
+          out += numbered([
+              f"{href} | index.html:{line}"
+              for href, line in parser.links
+          ])
+
+          out += ["", "INTERNAL ANCHORS:"]
+
+          out += numbered([
+              f"{href} | index.html:{line}"
+              for href, line in parser.links if href.startswith("#")
+          ])
+
+          out += section("11. DIAGNOSTICS")
+          out += [
+              f"Total detected warnings: {len(diagnostics)}",
+              ""
+          ]
+
+          if diagnostics:
+              out += numbered(diagnostics, 1000)
+          else:
+              out.append("No issues detected by the available static checks.")
+
+          out += section("12. LIMITATIONS AND ANALYSIS NOTES")
+          out += [
+              "- Static analysis cannot fully understand runtime behavior.",
+              "- Function call relationships are approximate.",
+              "- Dynamically generated HTML may not appear in the element inventory.",
+              "- Dynamic imports and computed file paths may be missed.",
+              "- Minified or obfuscated JavaScript can reduce detection accuracy.",
+              "- CSS selector parsing is heuristic and does not replace a CSS parser.",
+              "- External services may be used indirectly by libraries.",
+              "- A detected API reference does not prove that a request succeeds.",
+              "- Component categories are inferred, not guaranteed descriptions.",
+              "- Line numbers are approximate for extracted inline code.",
+              "- Only index.html and discovered local dependencies are analyzed.",
+              "",
+              "RECOMMENDED AI WORKFLOW:",
+              "1. Read this map to locate relevant components and functions.",
+              "2. Open the original source around the referenced line numbers.",
+              "3. Trace related functions, selectors and event handlers.",
+              "4. Check dependencies before changing shared behavior.",
+              "5. Preserve unrelated functionality.",
+              "6. Verify the result in the actual browser.",
+              "",
+              "END OF PROJECT INTELLIGENCE MAP"
+          ]
+
+          result = "\n".join(out) + "\n"
+          OUTPUT.write_text(result, encoding="utf-8")
+
+          print("Intelligence map generated.")
+          print(f"Output: {OUTPUT.name}")
+          print(f"Files analyzed: {len(sources)}")
+          print(f"Functions: {len(functions)}")
+          print(f"Components: {len(components)}")
+          print(f"Diagnostics: {len(diagnostics)}")
+          PY
+
+      - name: Commit and push intelligence map
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git add html_map.txt
-          git diff --cached --quiet || (git commit -m "chore: update html_map.txt [skip ci]" && git push)
+
+          if git diff --cached --quiet; then
+            echo "No changes in html_map.txt."
+          else
+            git commit -m "chore: update HTML intelligence map [skip ci]"
+            git push
+          fi
