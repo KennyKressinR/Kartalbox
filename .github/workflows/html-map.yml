@@ -1,1057 +1,1576 @@
-
-name: Update HTML Intelligence Map
+# HTML Map: genera html_map.txt, un mapa comprimido del proyecto para pasárselo a una IA.
+# Para sacar código concreto: Actions → HTML Map → Run workflow → campo "pedir".
+# El código sale en el resumen (Summary) de esa ejecución, listo para copiar.
+name: HTML Map
 
 on:
   push:
-    paths:
-      - 'index.html'
-      - '**/*.js'
-      - '**/*.mjs'
-      - '**/*.css'
-      - '**/*.json'
-      - '**/*.svg'
-      - '**/*.png'
-      - '**/*.jpg'
-      - '**/*.jpeg'
-      - '**/*.webp'
-      - '**/*.mp3'
-      - '**/*.wav'
-      - '**/*.ogg'
-      - '**/*.woff'
-      - '**/*.woff2'
-      - '.github/workflows/html-map.yml'
+    branches: ['**']
+    paths-ignore:
+      - 'html_map.txt'
+      - '**.md'
   workflow_dispatch:
+    inputs:
+      pedir:
+        description: 'Funciones, líneas (4790 o 120-180) o #id a extraer. Vacío: solo el mapa.'
+        required: false
+        default: ''
 
 permissions:
   contents: write
 
 concurrency:
-  group: html-intelligence-map
+  group: html-map-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
   build-map:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 10
+    env:
+      MAP_BUDGET: ''    # tokens del mapa; vacío = automático (8.000, hasta 16.000 en proyectos enormes)
+      MAP_EXCLUDE: ''   # opcional: "backup/,old/,versiones/"
+      MAP_COPIAS: ''    # "1" = indexar también las versiones casi iguales de un mismo HTML
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Generate intelligence map
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Instalar el parser (fuera del repo)
+        run: npm install --prefix "$RUNNER_TEMP/deps" --no-save --no-audit --no-fund --ignore-scripts acorn@8.18.0
+
+      - name: Crear generador fuera del repo
         run: |
-          python3 - <<'PY'
-          import os
-          import re
-          import json
-          import hashlib
-          from pathlib import Path
-          from collections import Counter, defaultdict
-          from html.parser import HTMLParser
-          from urllib.parse import urlparse
+          cat > "$RUNNER_TEMP/html_map.js" <<'HTMLMAP_JS'
+          'use strict';
+          // el análisis corre en un hilo con pila grande: el HTML armado con miles de "+" anida muchísimo
+          const { Worker, isMainThread } = require('worker_threads');
+          if (isMainThread) {
+            new Worker(__filename, { resourceLimits: { stackSizeMb: 256 } })
+              .on('error', e => { console.error(e); process.exitCode = 1; })
+              .on('exit', code => { if (code) process.exitCode = code; });
+            return;
+          }
+          const fs = require('fs');
+          const path = require('path');
+          const acorn = require('acorn');
 
-          ROOT = Path(".").resolve()
-          TARGET = ROOT / "index.html"
-          OUTPUT = ROOT / "html_map.txt"
+          // ---------- configuración ----------
+          const ROOT = process.cwd();
+          // 0 o vacío = automático: 8.000 tokens y crece despacio (hasta 16.000) en proyectos enormes
+          const FIXED_BUDGET = parseInt(process.env.MAP_BUDGET, 10) || 0;
+          const FOCUS = (process.env.MAP_FOCUS || '').split(/[\s,;]+/).filter(Boolean);
+          const EXCLUDE = (process.env.MAP_EXCLUDE || '').split(',').map(s => s.trim()).filter(Boolean);
+          const OUT = 'html_map.txt';
+          const SKIP = new Set(['.git', '.github', 'node_modules', 'vendor', 'bower_components', '__pycache__']);
+          const set = s => new Set(s.split(/\s+/).filter(Boolean));
+          const ASSET = /\.(png|jpe?g|gif|webp|svg|avif|ico|mp3|wav|ogg|m4a|mp4|webm|woff2?|ttf|otf|json|glb|gltf)([?#].*)?$/i;
+          const BUILTIN = set(`window self globalThis document console Math JSON Date Array Object String Number Boolean RegExp Error TypeError RangeError SyntaxError EvalError ReferenceError Promise Map Set WeakMap WeakSet WeakRef Symbol BigInt Proxy Reflect Intl Function Atomics SharedArrayBuffer
+          parseInt parseFloat isNaN isFinite encodeURI encodeURIComponent decodeURI decodeURIComponent escape unescape eval atob btoa structuredClone queueMicrotask reportError
+          setTimeout setInterval clearTimeout clearInterval requestAnimationFrame cancelAnimationFrame requestIdleCallback cancelIdleCallback
+          alert confirm prompt print open close focus blur stop scroll scrollTo scrollBy resizeTo postMessage addEventListener removeEventListener dispatchEvent getSelection getComputedStyle matchMedia
+          fetch Headers Request Response AbortController AbortSignal URL URLSearchParams FormData Blob File FileReader FileList TextEncoder TextDecoder XMLHttpRequest WebSocket EventSource CompressionStream DecompressionStream ReadableStream WritableStream
+          navigator location history screen localStorage sessionStorage indexedDB caches crypto performance devicePixelRatio innerWidth innerHeight outerWidth outerHeight scrollX scrollY visualViewport name status top parent frames opener
+          Image Audio Option AudioContext webkitAudioContext OfflineAudioContext Path2D ImageData ImageBitmap OffscreenCanvas createImageBitmap ClipboardItem
+          Event CustomEvent MouseEvent KeyboardEvent TouchEvent PointerEvent WheelEvent DragEvent EventTarget MessageEvent ErrorEvent MutationObserver ResizeObserver IntersectionObserver PerformanceObserver
+          Node NodeList Element HTMLElement HTMLCanvasElement HTMLImageElement HTMLInputElement DocumentFragment DOMParser XMLSerializer CSS CSSStyleSheet FontFace DOMMatrix DOMPoint DOMRect customElements
+          RTCPeerConnection RTCSessionDescription RTCIceCandidate BroadcastChannel MessageChannel Worker SharedWorker Notification MediaRecorder MediaStream MediaSource speechSynthesis SpeechSynthesisUtterance SpeechRecognition webkitSpeechRecognition
+          ArrayBuffer DataView Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array BigInt64Array BigUint64Array
+          require module exports process define importScripts onmessage onerror onload onresize event undefined NaN Infinity`);
+          // nombres de método demasiado genéricos para adivinar a qué objeto pertenecen
+          const COMMON = set(`push pop shift unshift splice slice sort reverse map filter reduce forEach find findIndex some every includes indexOf join concat keys values entries add delete has get set clear at fill flat flatMap split replace replaceAll trim match test exec toString valueOf then catch finally apply call bind log warn error info
+          appendChild append prepend remove removeChild insertBefore insertAdjacentHTML setAttribute getAttribute removeAttribute addEventListener removeEventListener querySelector querySelectorAll closest contains toggle focus blur click play pause load stop start send close open on off emit once next abort json text assign parse stringify floor ceil round random min max abs from of isArray now toFixed
+          draw fillRect strokeRect clearRect fillText beginPath closePath moveTo lineTo arc stroke save restore translate rotate scale drawImage getImageData putImageData setItem getItem removeItem preventDefault stopPropagation observe disconnect cloneNode scrollIntoView postMessage create connect resume update render init reset destroy show hide resize`);
+          const MUTATORS = set('push pop shift unshift splice sort reverse set add delete clear fill');
+          const NET = set('WebSocket RTCPeerConnection EventSource BroadcastChannel Worker SharedWorker Peer XMLHttpRequest');
+          const SOUND = /(sfx|sound|snd|sonido|beep|playtone|playmusic|playaudio|playnote)/i;
+          const SCREEN = /screen|modal|overlay|panel|view|page|popup|drawer|dialog|menu|hud|pantalla|ventana|sheet|lobby|scene|[-_](ov|scr)\b/i;
+          const STOPWORDS = set('get set update render init show hide on off handle do to is has add remove create new start stop open close load save draw check toggle apply reset build make run de el la los las del en un una');
 
-          MAX_FILES = 150
-          MAX_FILE_SIZE = 2_000_000
-          MAX_ITEMS = 500
-          MAX_TEXT = 350
+          // ---------- utilidades ----------
+          const short = (s, n) => { s = String(s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+          const cap = (a, n, sep = ',') => a.length > n ? a.slice(0, n).join(sep) + '+' + (a.length - n) : a.join(sep);
+          // estimación de tokens (no hay tokenizador oficial offline): sirve para repartir el presupuesto
+          const toks = s => (String(s).match(/[A-Z]+(?![a-z])|[A-Z]?[a-záéíóúñü]{1,7}|\d{1,3}|\n|[^\sA-Za-z0-9áéíóúñü]/g) || []).length;
+          const push = (map, k, v) => { if (!map.has(k)) map.set(k, new Set()); map.get(k).add(v); };
+          function lineFinder(src) {
+            const a = [0];
+            for (let i = src.indexOf('\n'); i >= 0; i = src.indexOf('\n', i + 1)) a.push(i + 1);
+            return pos => { let lo = 0, hi = a.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (a[m] <= pos) lo = m; else hi = m - 1; } return lo + 1; };
+          }
 
-          if not TARGET.exists():
-              raise SystemExit("ERROR: No se encontró index.html en la raíz.")
+          // ---------- títulos de sección a partir de comentarios ----------
+          function bannerTitle(raw) {
+            if (!/([=═─━*#~_-])\1{3,}|#region|\bMARK:/.test(raw)) return null;
+            for (let l of raw.split('\n')) {
+              l = l.replace(/#region|MARK:/g, ' ').replace(/([=═─━*#~_|-])\1+/g, ' ').replace(/^[\s=═─━*#~_|:·•\/-]+|[\s=═─━*#~_|:·•\/-]+$/g, '').trim();
+              if (/[A-Za-zÁÉÍÓÚáéíóúÑñ]{2}/.test(l) && !/[;{}]$/.test(l)) return short(l, 40);
+            }
+            return null;
+          }
+          // comentarios consecutivos = un solo bloque (banner de varias líneas)
+          function commentGroups(list) {
+            const out = [];
+            for (const c of list) {
+              const g = out[out.length - 1];
+              if (g && c.line <= g.end + 1) { g.text += '\n' + c.text; g.end = c.end; } else out.push({ text: c.text, line: c.line, end: c.end, pos: c.pos });
+            }
+            return out;
+          }
 
-          def read_file(path):
-              try:
-                  if path.stat().st_size > MAX_FILE_SIZE:
-                      return None
-                  return path.read_text(encoding="utf-8", errors="replace")
-              except Exception:
-                  return None
+          // ---------- HTML ----------
+          const VOID = set('area base br col embed hr img input link meta source track wbr param keygen');
+          const RAW = set('script style textarea title');
+          const AUTOCLOSE = { li: ['li'], p: ['p'], option: ['option'], tr: ['tr', 'td', 'th'], td: ['td', 'th'], th: ['td', 'th'], dt: ['dt', 'dd'], dd: ['dt', 'dd'] };
+          const decode = s => s.replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&times;/g, '×').replace(/&#?\w+;/g, '');
 
-          def relative(path):
-              try:
-                  return str(path.relative_to(ROOT))
-              except Exception:
-                  return str(path)
+          function parseHTML(src) {
+            const line = lineFinder(src);
+            const root = { tag: '#root', attrs: {}, children: [], text: '' };
+            const stack = [root], elements = [], comments = [], stray = [];
+            const re = /<!--([\s\S]*?)(?:-->|$)|<![^>]*>|<\/([a-zA-Z][\w:-]*)[^>]*>|<([a-zA-Z][\w:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
+            let last = 0, m;
+            while ((m = re.exec(src))) {
+              const top = () => stack[stack.length - 1];
+              const text = src.slice(last, m.index);
+              if (text.trim()) top().text += ' ' + text;
+              last = re.lastIndex;
+              if (m[1] !== undefined) { comments.push({ text: m[1], line: line(m.index), end: line(re.lastIndex - 1) }); continue; }
+              if (m[2]) {
+                const t = m[2].toLowerCase();
+                let i = stack.length - 1;
+                while (i > 0 && stack[i].tag !== t) i--;
+                if (i > 0) { for (let j = stack.length - 1; j >= i; j--) stack[j].end = line(m.index); stack.length = i; }
+                else if (!VOID.has(t)) stray.push({ tag: t, line: line(m.index) });
+                continue;
+              }
+              if (!m[3]) continue;
+              const tag = m[3].toLowerCase(), attrs = {};
+              const are = /([^\s=\/"'<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+              let a;
+              while ((a = are.exec(m[4]))) attrs[a[1].toLowerCase()] = a[2] ?? a[3] ?? a[4] ?? '';
+              if (AUTOCLOSE[tag]) while (stack.length > 1 && AUTOCLOSE[tag].includes(top().tag)) stack.pop();
+              const el = { tag, attrs, line: line(m.index), end: line(re.lastIndex - 1), children: [], text: '', parent: top() };
+              top().children.push(el);
+              elements.push(el);
+              if (RAW.has(tag)) {
+                const close = new RegExp('</' + tag + '(?=[\\s/>])', 'ig');
+                close.lastIndex = re.lastIndex;
+                const c = close.exec(src), stop = c ? c.index : src.length;
+                el.raw = src.slice(re.lastIndex, stop);
+                el.rawLine = line(re.lastIndex) - 1;
+                el.end = line(stop);
+                const gt = src.indexOf('>', stop);
+                re.lastIndex = last = gt < 0 ? src.length : gt + 1;
+                continue;
+              }
+              if (!VOID.has(tag) && !m[4].trim().endsWith('/')) stack.push(el);
+            }
+            return { elements, comments, stray };
+          }
 
-          def line_at(text, position):
-              return text.count("\n", 0, position) + 1
+          // ---------- CSS ----------
+          function parseCSS(css, base, out) {
+            const line = lineFinder(css);
+            css = css.replace(/\/\*[\s\S]*?(\*\/|$)/g, (c, _e, off) => {
+              out.comments.push({ text: c.slice(2, -2), line: base + line(off), end: base + line(off + c.length - 1) });
+              return c.replace(/[^\n]/g, ' ');
+            });
+            let i = 0;
+            const n = css.length;
+            const skipString = q => { i++; while (i < n && css[i] !== q && css[i] !== '\n') { if (css[i] === '\\') i++; i++; } i++; };
+            const skipBlock = () => {
+              let d = 1;
+              while (i < n && d) {
+                const ch = css[i];
+                if (ch === '"' || ch === "'") { skipString(ch); continue; }
+                if (ch === '{') d++; else if (ch === '}') d--;
+                i++;
+              }
+            };
+            const rule = (sel, body, l) => {
+              const classes = (sel.match(/\.[A-Za-z_][\w-]*/g) || []).map(c => c.slice(1));
+              classes.forEach(c => out.classes.add(c));
+              for (const v of body.matchAll(/(--[\w-]+)\s*:\s*([^;}]+)/g)) if (!out.vars.has(v[1])) out.vars.set(v[1], { value: short(v[2], 14), line: l });
+              const an = body.match(/(?:^|[;\s])animation(?:-name)?\s*:\s*([^;}]+)/);
+              if (an) classes.forEach(c => out.classAnim.set(c, an[1]));
+              for (const u of body.matchAll(/url\(\s*['"]?([^'")]+)/g)) out.urls.push({ ref: u[1], line: l });
+            };
+            const block = () => {
+              let start = i;
+              while (i < n) {
+                const ch = css[i];
+                if (ch === '"' || ch === "'") { skipString(ch); continue; }
+                if (ch === '{') {
+                  const pre = css.slice(start, i), prelude = pre.trim(), l = base + line(start + pre.length - pre.trimStart().length);
+                  i++;
+                  if (/^@(media|supports|layer|container)/i.test(prelude)) { out.media.push({ q: short(prelude.replace(/^@media\s*/i, ''), 40), line: l }); block(); }
+                  else if (/^@(-\w+-)?keyframes/i.test(prelude)) { out.keyframes.set(prelude.split(/\s+/)[1], l); skipBlock(); }
+                  else { const b = i; skipBlock(); rule(prelude, css.slice(b, i - 1), l); }
+                  start = i;
+                  continue;
+                }
+                if (ch === '}') { i++; return; }
+                if (ch === ';') {
+                  const st = css.slice(start, i).match(/@import\s+(?:url\()?\s*['"]?([^'");\s]+)/);
+                  if (st) out.urls.push({ ref: st[1], line: base + line(i) });
+                  start = i + 1;
+                }
+                i++;
+              }
+            };
+            while (i < n) block();
+          }
 
-          def clean(value):
-              return re.sub(r"\s+", " ", str(value or "")).strip()
+          // ---------- AST ----------
+          function children(n) {
+            const out = [];
+            for (const k in n) {
+              if (k === 'type' || k === 'loc' || k === 'start' || k === 'end') continue;
+              const v = n[k];
+              if (!v || typeof v !== 'object') continue;
+              if (Array.isArray(v)) { for (const c of v) if (c && typeof c.type === 'string') out.push(c); }
+              else if (typeof v.type === 'string') out.push(v);
+            }
+            return out;
+          }
+          const isFn = n => !!n && (n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' || n.type === 'ArrowFunctionExpression');
+          function patternIds(p, out = []) {
+            if (!p) return out;
+            if (p.type === 'Identifier') out.push(p);
+            else if (p.type === 'ObjectPattern') p.properties.forEach(q => patternIds(q.type === 'RestElement' ? q.argument : q.value, out));
+            else if (p.type === 'ArrayPattern') p.elements.forEach(e => patternIds(e, out));
+            else if (p.type === 'AssignmentPattern') patternIds(p.left, out);
+            else if (p.type === 'RestElement') patternIds(p.argument, out);
+            return out;
+          }
+          function memberPath(n) {
+            const p = [];
+            while (n) {
+              if (n.type === 'Identifier') { p.unshift(n.name); return p; }
+              if (n.type === 'ThisExpression') { p.unshift('this'); return p; }
+              if (n.type === 'ChainExpression') { n = n.expression; continue; }
+              if (n.type !== 'MemberExpression') return null;
+              if (!n.computed) p.unshift(n.property.type === 'PrivateIdentifier' ? '#' + n.property.name : n.property.name);
+              else if (n.property.type === 'Literal' && typeof n.property.value === 'string' && /^[\w$]+$/.test(n.property.value)) p.unshift(n.property.value);
+              n = n.object;
+            }
+            return null;
+          }
+          const cleanPath = mp => mp ? mp.filter((x, i) => !(i === 0 && mp.length > 1 && /^(window|self|globalThis)$/.test(x)) && x !== 'prototype').join('.') : null;
+          const keyName = p => {
+            const k = p.key;
+            if (p.computed) return k.type === 'Literal' ? String(k.value) : '[]';
+            return k.type === 'Identifier' ? k.name : k.type === 'PrivateIdentifier' ? '#' + k.name : String(k.value);
+          };
+          const isBind = e => e.type === 'CallExpression' && e.callee.type === 'MemberExpression' && e.callee.property.name === 'bind';
+          // IIFE o DOMContentLoaded/load: su interior cuenta como "nivel de la app"
+          function isWrapper(n, parent, grand) {
+            if (!parent) return false;
+            if (parent.type === 'CallExpression') {
+              if (parent.callee === n) return true;
+              const c = parent.callee;
+              const name = c.type === 'MemberExpression' ? c.property.name : c.name;
+              return name === 'addEventListener' && parent.arguments[1] === n && /^(DOMContentLoaded|load)$/.test(parent.arguments[0]?.value);
+            }
+            if (parent.type === 'MemberExpression' && parent.object === n) return grand?.type === 'CallExpression' && /^(call|apply)$/.test(parent.property.name);
+            if (parent.type === 'AssignmentExpression') return /^(window\.)?onload$/.test(memberPath(parent.left)?.join('.') || '');
+            return false;
+          }
+          let SCOPE_ID = 0;
+          class Scope {
+            constructor(parent, app) { this.parent = parent; this.app = app; this.vars = new Map(); this.id = ++SCOPE_ID; }
+            find(name) { for (let s = this; s; s = s.parent) { const b = s.vars.get(name); if (b) return b; } return null; }
+          }
 
-          def section(title):
-              return "\n" + "=" * 88 + "\n" + title.upper() + "\n" + "=" * 88 + "\n"
+          // ---------- análisis de un documento (un HTML con sus scripts) ----------
+          function analyze(doc, budget) {
+            const G = new Scope(null, true);
+            const records = [], groups = new Map(), bindings = [], events = [], directRefs = [];
+            const RECORD = new WeakMap(), SCOPE = new WeakMap();
+            const referenced = new Set(), strWords = new Set(), dynIds = new Set(), htmlClasses = new Set();
+            const idRefs = new Map(), selRefs = new Map(), storage = new Map(), net = new Map(), resources = [];
+            const missingHandlers = new Map(), unknownCalls = new Map(), errors = [], checks = [], tops = [];
+            const css = { vars: new Map(), keyframes: new Map(), media: [], classAnim: new Map(), classes: new Set(), urls: [], comments: [] };
+            const at = (file, line) => file === doc.html ? String(line) : `${file}:${line}`;
 
-          def numbered(items, limit=MAX_ITEMS):
-              result = []
-              for item in items[:limit]:
-                  result.append("- " + str(item))
-              if len(items) > limit:
-                  result.append(f"- ... {len(items) - limit} elementos adicionales omitidos.")
-              return result
+            // ----- 1. recoger HTML, CSS y scripts en orden de ejecución -----
+            const scripts = [], htmlParts = [], cssParts = [], blocks = [], ids = new Map();
+            let html = null, externalLibs = new Set(), order = 0;
+            const addScript = s => { s.order = (s.late ? 1e6 : 0) + order++; scripts.push(s); };
+            const addResource = (ref, file, line, from) => { if (ref && !/^(#|data:|blob:|javascript:|mailto:|tel:)/i.test(ref) && !/\$\{|\*|\{\{/.test(ref)) resources.push({ ref: ref.trim(), file, line, from }); };
 
-          # --------------------------------------------------
-          # HTML PARSER
-          # --------------------------------------------------
-
-          class ProjectParser(HTMLParser):
-              def __init__(self):
-                  super().__init__(convert_charrefs=True)
-                  self.elements = []
-                  self.ids = []
-                  self.classes = Counter()
-                  self.tags = Counter()
-                  self.scripts = []
-                  self.stylesheets = []
-                  self.inline_events = []
-                  self.forms = []
-                  self.controls = []
-                  self.assets = []
-                  self.links = []
-                  self.stack = []
-                  self.current_form = None
-                  self.title = ""
-                  self.headings = []
-                  self.text_samples = []
-
-              def handle_starttag(self, tag, attrs):
-                  attrs = dict(attrs)
-                  line = self.getpos()[0]
-                  self.tags[tag] += 1
-
-                  element = {
-                      "tag": tag,
-                      "line": line,
-                      "id": attrs.get("id", ""),
-                      "classes": clean(attrs.get("class", "")).split(),
-                      "type": attrs.get("type", ""),
-                      "name": attrs.get("name", ""),
-                      "role": attrs.get("role", ""),
-                      "text": "",
-                      "attrs": attrs
+            if (doc.html) {
+              const src = doc.read(doc.html);
+              html = parseHTML(src);
+              for (const el of html.elements) {
+                const a = el.attrs;
+                if (a.id) push(ids, a.id, el.line);
+                (a.class || '').split(/\s+/).filter(Boolean).forEach(c => htmlClasses.add(c));
+                for (const k of ['src', 'href', 'poster']) if (k in a && el.tag !== 'a') addResource(a[k], doc.html, el.line, 'html');
+                for (const u of (a.style || '').matchAll(/url\(\s*(?:&quot;|['"])?([^'")&]+)/g)) addResource(u[1], doc.html, el.line, 'html');
+                if (el.tag === 'body') blocks.push(`${el.line} <body>`);
+                if (el.tag === 'style') { blocks.push(`${el.line} <style>`); parseCSS(el.raw, el.rawLine, css); css.urls.splice(0).forEach(u => addResource(u.ref, doc.html, u.line, 'css')); }
+                if (el.tag === 'script') {
+                  const type = (a.type || '').toLowerCase(), module = type === 'module';
+                  if (a.src) {
+                    if (/^(https?:)?\/\//.test(a.src)) { externalLibs.add(a.src); continue; }
+                    const rel = path.posix.normalize(a.src.startsWith('/') ? a.src.slice(1) : path.posix.join(path.posix.dirname(doc.html), a.src.split(/[?#]/)[0]));
+                    if (doc.js.includes(rel)) { blocks.push(`${el.line} <script src=${rel}>`); addScript({ file: rel, src: doc.read(rel), offset: 0, module, late: module || 'defer' in a, line: 1, external: true }); }
+                  } else if (['', 'module', 'text/javascript', 'application/javascript'].includes(type) && el.raw.trim()) {
+                    blocks.push(`${el.line} <script${a.id ? '#' + a.id : ''}${module ? ' module' : ''}>`);
+                    addScript({ file: doc.html, src: el.raw, offset: el.rawLine, module, late: module, line: el.line, idAttr: a.id });
+                  } else if (/babel|jsx|typescript/.test(type)) {
+                    checks.push(`<script type="${type}"> en ${el.line}: JSX/TS en línea, no analizado`);
+                  } else if (/template|x-tmpl|text\/html/.test(type)) {
+                    for (const m of el.raw.matchAll(/\sid\s*=\s*["']([^"']+)/g)) push(ids, m[1], el.line);
                   }
-
-                  self.elements.append(element)
-
-                  if element["id"]:
-                      self.ids.append((element["id"], line, tag))
-
-                  for cls in element["classes"]:
-                      self.classes[cls] += 1
-
-                  if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-                      self.headings.append((tag, line))
-
-                  if tag == "script":
-                      self.scripts.append({
-                          "line": line,
-                          "src": attrs.get("src", ""),
-                          "type": attrs.get("type", ""),
-                          "inline": not bool(attrs.get("src"))
-                      })
-
-                  if tag == "link" and "stylesheet" in attrs.get("rel", "").lower():
-                      self.stylesheets.append({
-                          "line": line,
-                          "href": attrs.get("href", "")
-                      })
-
-                  if tag in ("img", "audio", "video", "source", "iframe", "track"):
-                      for key in ("src", "poster"):
-                          if attrs.get(key):
-                              self.assets.append((tag, key, attrs[key], line))
-
-                  if tag in ("a", "area") and attrs.get("href"):
-                      self.links.append((attrs["href"], line))
-
-                  if tag == "form":
-                      self.current_form = {
-                          "line": line,
-                          "id": attrs.get("id", ""),
-                          "method": attrs.get("method", "get"),
-                          "action": attrs.get("action", ""),
-                          "fields": []
-                      }
-                      self.forms.append(self.current_form)
-
-                  if tag in ("input", "textarea", "select", "button"):
-                      control = {
-                          "tag": tag,
-                          "line": line,
-                          "id": attrs.get("id", ""),
-                          "type": attrs.get("type", ""),
-                          "name": attrs.get("name", ""),
-                          "text": attrs.get("aria-label", attrs.get("placeholder", ""))
-                      }
-                      self.controls.append(control)
-                      if self.current_form is not None:
-                          self.current_form["fields"].append(control)
-
-                  for key, value in attrs.items():
-                      if key.lower().startswith("on"):
-                          self.inline_events.append(
-                              (key, value[:MAX_TEXT], tag, line)
-                          )
-
-                  if tag not in ("area", "base", "br", "col", "embed",
-                                 "hr", "img", "input", "link", "meta",
-                                 "param", "source", "track", "wbr"):
-                      self.stack.append(element)
-
-              def handle_data(self, data):
-                  value = clean(data)
-                  if not value:
-                      return
-
-                  if self.stack:
-                      current = self.stack[-1]
-                      if len(current["text"]) < MAX_TEXT:
-                          current["text"] += " " + value
-
-                  if len(self.text_samples) < 100:
-                      self.text_samples.append(value[:100])
-
-              def handle_endtag(self, tag):
-                  for i in range(len(self.stack) - 1, -1, -1):
-                      if self.stack[i]["tag"] == tag:
-                          del self.stack[i:]
-                          break
-
-                  if tag == "form":
-                      self.current_form = None
-
-          html = read_file(TARGET)
-          if html is None:
-              raise SystemExit("ERROR: No se pudo leer index.html.")
-
-          parser = ProjectParser()
-          parser.feed(html)
-
-          # --------------------------------------------------
-          # FILE COLLECTION AND DEPENDENCIES
-          # --------------------------------------------------
-
-          sources = {}
-          file_queue = []
-          visited = set()
-          missing = []
-          external = set()
-          dependencies = []
-
-          def resolve_local(value, origin):
-              value = value.split("#")[0].split("?")[0].strip()
-              if not value or value.startswith(("data:", "blob:", "javascript:", "mailto:", "tel:")):
-                  return None
-
-              parsed = urlparse(value)
-              if parsed.scheme or parsed.netloc or value.startswith("//"):
-                  external.add(value)
-                  return None
-
-              try:
-                  if value.startswith("/"):
-                      candidate = ROOT / value.lstrip("/")
-                  else:
-                      candidate = origin.parent / value
-
-                  candidate = candidate.resolve()
-                  candidate.relative_to(ROOT)
-                  return candidate
-              except Exception:
-                  return None
-
-          sources[TARGET] = html
-
-          for item in parser.scripts:
-              if item["src"]:
-                  file_queue.append((item["src"], TARGET, item["line"], "script"))
-
-          for item in parser.stylesheets:
-              if item["href"]:
-                  file_queue.append((item["href"], TARGET, item["line"], "stylesheet"))
-
-          for tag, attr, value, line in parser.assets:
-              file_queue.append((value, TARGET, line, "asset"))
-
-          processed_count = 0
-
-          while file_queue and processed_count < MAX_FILES:
-              value, origin, line, kind = file_queue.pop(0)
-
-              candidate = resolve_local(value, origin)
-
-              if candidate is None:
-                  if value.startswith(("http://", "https://", "//")):
-                      dependencies.append((kind, value, "EXTERNAL", line))
-                  continue
-
-              if not candidate.exists():
-                  missing.append((relative(candidate), relative(origin), line))
-                  continue
-
-              dependencies.append((kind, relative(candidate), "LOCAL", line))
-
-              if candidate in visited:
-                  continue
-
-              visited.add(candidate)
-              content = read_file(candidate)
-
-              if content is None:
-                  continue
-
-              sources[candidate] = content
-              processed_count += 1
-
-              # JavaScript imports and requires
-              if candidate.suffix.lower() in (".js", ".mjs"):
-                  patterns = [
-                      r'import\s+(?:.*?\s+from\s+)?["\']([^"\']+)["\']',
-                      r'import\s*\(\s*["\']([^"\']+)["\']\s*\)',
-                      r'export\s+.*?\s+from\s+["\']([^"\']+)["\']',
-                      r'require\s*\(\s*["\']([^"\']+)["\']\s*\)'
-                  ]
-
-                  for pattern in patterns:
-                      for match in re.finditer(pattern, content):
-                          file_queue.append((
-                              match.group(1), candidate,
-                              line_at(content, match.start()), "import"
-                          ))
-
-              # CSS imports and url() resources
-              if candidate.suffix.lower() == ".css":
-                  for match in re.finditer(
-                      r'@import\s+(?:url\()?["\']?([^"\')\s;]+)',
-                      content, re.I
-                  ):
-                      file_queue.append((
-                          match.group(1), candidate,
-                          line_at(content, match.start()), "css-import"
-                      ))
-
-                  for match in re.finditer(
-                      r'url\(\s*["\']?([^"\')]+)',
-                      content, re.I
-                  ):
-                      file_queue.append((
-                          match.group(1), candidate,
-                          line_at(content, match.start()), "css-resource"
-                      ))
-
-          # --------------------------------------------------
-          # SOURCE ANALYSIS
-          # --------------------------------------------------
-
-          functions = []
-          events = []
-          storage = []
-          network = []
-          css_selectors = []
-          css_variables = []
-          media_queries = []
-          animations = []
-          js_classes = []
-          function_names = set()
-          function_calls = defaultdict(set)
-          diagnostics = []
-          script_sources = []
-          style_sources = []
-
-          function_patterns = [
-              re.compile(
-                  r'\bfunction\s+([A-Za-z_$][\w$]*)\s*\('
-              ),
-              re.compile(
-                  r'\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*'
-                  r'(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|'
-                  r'[A-Za-z_$][\w$]*\s*=>)'
-              ),
-              re.compile(
-                  r'\b([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*\{'
-              )
-          ]
-
-          for path, content in sources.items():
-              suffix = path.suffix.lower()
-              filename = relative(path)
-
-              if suffix in (".js", ".mjs"):
-                  script_sources.append((filename, content, 1))
-
-              if suffix == ".css":
-                  style_sources.append((filename, content, 1))
-
-              if suffix not in (".js", ".mjs", ".css"):
-                  continue
-
-              if suffix in (".js", ".mjs"):
-                  local_names = set()
-
-                  for pattern in function_patterns:
-                      for match in pattern.finditer(content):
-                          name = match.group(1)
-                          if name not in ("if", "for", "while", "switch",
-                                          "catch", "function"):
-                              local_names.add(name)
-                              function_names.add(name)
-                              functions.append(
-                                  (name, filename, line_at(content, match.start()))
-                              )
-
-                  for match in re.finditer(
-                      r'\baddEventListener\s*\(\s*["\']([^"\']+)',
-                      content
-                  ):
-                      events.append((
-                          match.group(1), filename,
-                          line_at(content, match.start()), "addEventListener"
-                      ))
-
-                  for match in re.finditer(
-                      r'\bon(click|change|input|submit|load|keydown|keyup|'
-                      r'mousedown|mouseup|touchstart|touchend|pointerdown)'
-                      r'\s*=\s*',
-                      content, re.I
-                  ):
-                      events.append((
-                          match.group(1), filename,
-                          line_at(content, match.start()), "inline"
-                      ))
-
-                  for keyword in (
-                      "localStorage", "sessionStorage", "indexedDB",
-                      "document.cookie", "caches.open"
-                  ):
-                      for match in re.finditer(re.escape(keyword), content):
-                          storage.append((
-                              keyword, filename,
-                              line_at(content, match.start())
-                          ))
-
-                  for keyword in (
-                      "fetch(", "XMLHttpRequest", "WebSocket",
-                      "EventSource", "RTCPeerConnection",
-                      "navigator.sendBeacon"
-                  ):
-                      for match in re.finditer(re.escape(keyword), content):
-                          network.append((
-                              keyword, filename,
-                              line_at(content, match.start())
-                          ))
-
-                  for name in local_names:
-                      pattern = r'\b' + re.escape(name) + r'\s*\('
-                      for match in re.finditer(pattern, content):
-                          if not any(
-                              f[0] == name and
-                              abs(f[2] - line_at(content, match.start())) < 1
-                              for f in functions
-                          ):
-                              function_calls[name].add(
-                                  line_at(content, match.start())
-                              )
-
-                  for match in re.finditer(
-                      r'\bclass\s+([A-Za-z_$][\w$]*)', content
-                  ):
-                      js_classes.append((
-                          match.group(1), filename,
-                          line_at(content, match.start())
-                      ))
-
-              if suffix == ".css":
-                  for match in re.finditer(r'([^{}]+)\{', content):
-                      selector = clean(match.group(1))
-                      if selector and not selector.startswith("@"):
-                          css_selectors.append((
-                              selector[:180], filename,
-                              line_at(content, match.start())
-                          ))
-
-                  for match in re.finditer(
-                      r'(--[A-Za-z0-9_-]+)\s*:\s*([^;}{]+)',
-                      content
-                  ):
-                      css_variables.append((
-                          match.group(1), clean(match.group(2))[:100],
-                          filename, line_at(content, match.start())
-                      ))
-
-                  for match in re.finditer(
-                      r'@media\s+([^{]+)', content, re.I
-                  ):
-                      media_queries.append((
-                          clean(match.group(1)), filename,
-                          line_at(content, match.start())
-                      ))
-
-                  for match in re.finditer(
-                      r'@keyframes\s+([A-Za-z0-9_-]+)', content, re.I
-                  ):
-                      animations.append((
-                          match.group(1), filename,
-                          line_at(content, match.start())
-                      ))
-
-          # Inline JavaScript and CSS from index.html
-          for match in re.finditer(
-              r'<script\b([^>]*)>(.*?)</script\s*>',
-              html, re.I | re.S
-          ):
-              attrs = match.group(1)
-              code = match.group(2)
-              if re.search(r'\bsrc\s*=', attrs, re.I):
-                  continue
-              if not code.strip():
-                  continue
-
-              start_line = line_at(html, match.start(2))
-              script_sources.append(("index.html (inline)", code, start_line))
-
-          for match in re.finditer(
-              r'<style\b[^>]*>(.*?)</style\s*>',
-              html, re.I | re.S
-          ):
-              code = match.group(1)
-              if code.strip():
-                  style_sources.append((
-                      "index.html (inline CSS)", code,
-                      line_at(html, match.start(1))
-                  ))
-
-          # Analyze embedded code with original line offsets
-          for filename, code, offset in script_sources:
-              for pattern in function_patterns:
-                  for match in pattern.finditer(code):
-                      name = match.group(1)
-                      if name in ("if", "for", "while", "switch", "catch"):
-                          continue
-                      functions.append((
-                          name, filename,
-                          offset + line_at(code, match.start()) - 1
-                      ))
-                      function_names.add(name)
-
-              for match in re.finditer(
-                  r'\baddEventListener\s*\(\s*["\']([^"\']+)',
-                  code
-              ):
-                  events.append((
-                      match.group(1), filename,
-                      offset + line_at(code, match.start()) - 1,
-                      "addEventListener"
-                  ))
-
-              for keyword in (
-                  "localStorage", "sessionStorage", "indexedDB",
-                  "document.cookie", "caches.open"
-              ):
-                  for match in re.finditer(re.escape(keyword), code):
-                      storage.append((
-                          keyword, filename,
-                          offset + line_at(code, match.start()) - 1
-                      ))
-
-              for keyword in (
-                  "fetch(", "XMLHttpRequest", "WebSocket",
-                  "EventSource", "RTCPeerConnection",
-                  "navigator.sendBeacon"
-              ):
-                  for match in re.finditer(re.escape(keyword), code):
-                      network.append((
-                          keyword, filename,
-                          offset + line_at(code, match.start()) - 1
-                      ))
-
-          for filename, code, offset in style_sources:
-              for match in re.finditer(r'([^{}]+)\{', code):
-                  selector = clean(match.group(1))
-                  if selector and not selector.startswith("@"):
-                      css_selectors.append((
-                          selector[:180], filename,
-                          offset + line_at(code, match.start()) - 1
-                      ))
-
-              for match in re.finditer(
-                  r'(--[A-Za-z0-9_-]+)\s*:\s*([^;}{]+)', code
-              ):
-                  css_variables.append((
-                      match.group(1), clean(match.group(2))[:100],
-                      filename, offset + line_at(code, match.start()) - 1
-                  ))
-
-              for match in re.finditer(r'@media\s+([^{]+)', code, re.I):
-                  media_queries.append((
-                      clean(match.group(1)), filename,
-                      offset + line_at(code, match.start()) - 1
-                  ))
-
-              for match in re.finditer(
-                  r'@keyframes\s+([A-Za-z0-9_-]+)', code, re.I
-              ):
-                  animations.append((
-                      match.group(1), filename,
-                      offset + line_at(code, match.start()) - 1
-                  ))
-
-          # --------------------------------------------------
-          # HTML DIAGNOSTICS
-          # --------------------------------------------------
-
-          id_groups = defaultdict(list)
-
-          for ident, line, tag in parser.ids:
-              id_groups[ident].append((line, tag))
-
-          for ident, locations in id_groups.items():
-              if len(locations) > 1:
-                  diagnostics.append(
-                      f"DUPLICATE ID: #{ident} appears at " +
-                      ", ".join(
-                          f"{tag}:{line}" for line, tag in locations
-                      )
-                  )
-
-          for path, origin, line in missing:
-              diagnostics.append(
-                  f"MISSING FILE: {path} referenced from {origin}:{line}"
-              )
-
-          known_ids = set(id_groups)
-
-          for href, line in parser.links:
-              if href.startswith("#") and href[1:] not in known_ids:
-                  diagnostics.append(
-                      f"UNRESOLVED ANCHOR: {href} at index.html:{line}"
-                  )
-
-          for element in parser.elements:
-              if element["tag"] == "img":
-                  if not element["attrs"].get("alt"):
-                      diagnostics.append(
-                          f"IMAGE WITHOUT ALT at line {element['line']}"
-                      )
-
-          # --------------------------------------------------
-          # COMPONENT INFERENCE
-          # --------------------------------------------------
-
-          components = []
-
-          for element in parser.elements:
-              tag = element["tag"]
-              ident = element["id"]
-              classes = element["classes"]
-              role = element["role"]
-              attrs = element["attrs"]
-              text_value = clean(element["text"])[:100]
-
-              clues = []
-              category = "Generic element"
-              confidence = "LOW"
-
-              if tag == "form":
-                  category, confidence = "Form", "HIGH"
-              elif tag == "canvas":
-                  category, confidence = "Canvas / drawing area", "HIGH"
-              elif tag == "nav":
-                  category, confidence = "Navigation", "HIGH"
-              elif tag == "header":
-                  category, confidence = "Header", "HIGH"
-              elif tag == "footer":
-                  category, confidence = "Footer", "HIGH"
-              elif tag == "main":
-                  category, confidence = "Main content", "HIGH"
-              elif tag == "dialog" or role == "dialog":
-                  category, confidence = "Dialog / modal", "HIGH"
-              elif tag == "button" or role == "button":
-                  category, confidence = "Interactive button", "HIGH"
-              elif tag in ("input", "select", "textarea"):
-                  category, confidence = "Input control", "HIGH"
-              elif tag == "aside":
-                  category, confidence = "Sidebar / complementary content", "HIGH"
-              elif tag == "section":
-                  category, confidence = "Content section", "MEDIUM"
-
-              naming = " ".join([ident] + classes).lower()
-
-              clues_map = [
-                  (("modal", "dialog", "popup"), "Modal / popup"),
-                  (("menu", "navigation", "navbar"), "Menu / navigation"),
-                  (("sidebar", "drawer"), "Sidebar / drawer"),
-                  (("tab",), "Tab / tab panel"),
-                  (("screen", "page", "view"), "Screen / view"),
-                  (("game", "battle", "arena"), "Game area"),
-                  (("inventory", "items"), "Inventory"),
-                  (("settings", "config"), "Settings"),
-                  (("shop", "store"), "Shop / store"),
-                  (("chat", "message"), "Chat interface"),
-                  (("player", "character"), "Player / character"),
-                  (("card",), "Card component"),
-                  (("tooltip",), "Tooltip"),
-                  (("toast", "notification"), "Notification")
-              ]
-
-              for words, label in clues_map:
-                  if any(word in naming for word in words):
-                      if confidence == "LOW":
-                          category = label
-                          confidence = "MEDIUM"
-                          clues.append("Naming clue")
-                      break
-
-              if tag in ("div", "section", "article") and text_value:
-                  clues.append("Contains visible text")
-
-              if ident:
-                  clues.append("ID: #" + ident)
-
-              if classes:
-                  clues.append("Classes: " + ", ".join(classes[:5]))
-
-              if tag in ("div", "section", "article", "aside", "main",
-                         "nav", "header", "footer", "dialog", "canvas"):
-                  components.append({
-                      "category": category,
-                      "confidence": confidence,
-                      "tag": tag,
-                      "id": ident,
-                      "classes": classes,
-                      "line": element["line"],
-                      "text": text_value,
-                      "clues": clues
-                  })
-
-          # --------------------------------------------------
-          # OUTPUT
-          # --------------------------------------------------
-
-          sha = os.environ.get("GITHUB_SHA", "")[:12]
-          branch = os.environ.get("GITHUB_REF_NAME", "unknown")
-          total_bytes = sum(
-              len(content.encode("utf-8"))
-              for content in sources.values()
-          )
-
-          out = []
-
-          out += [
-              "PROJECT INTELLIGENCE MAP",
-              "Generated automatically by GitHub Actions.",
-              "",
-              f"PROJECT: {ROOT.name}",
-              f"BRANCH: {branch}",
-              f"COMMIT: {sha}",
-              f"MAIN FILE: index.html",
-              f"HTML LINES: {len(html.splitlines())}",
-              f"FILES ANALYZED: {len(sources)}",
-              f"TOTAL SOURCE SIZE: {total_bytes:,} bytes",
-              f"GENERATION: Automatic static analysis",
-              "",
-              "PURPOSE:",
-              "This document describes the project's structure, code,",
-              "interactions, dependencies and detected relationships.",
-              "Use it as a navigation guide before modifying source code.",
-              "",
-              "IMPORTANT:",
-              "This map is generated through static analysis.",
-              "Inferred relationships are not guaranteed runtime behavior.",
-              "Always verify the original source before making changes.",
-              ""
-          ]
-
-          out += section("01. PROJECT OVERVIEW")
-          out += [
-              f"HTML elements: {len(parser.elements)}",
-              f"Unique IDs: {len(id_groups)}",
-              f"CSS classes: {len(parser.classes)}",
-              f"Detected functions: {len(functions)}",
-              f"Detected event listeners: {len(events)}",
-              f"Forms: {len(parser.forms)}",
-              f"Controls: {len(parser.controls)}",
-              f"Assets: {len(parser.assets)}",
-              f"Local dependencies: {sum(1 for d in dependencies if d[2] == 'LOCAL')}",
-              f"External dependencies: {len(external)}",
-              f"Diagnostics: {len(diagnostics)}",
-              "",
-              "HTML TAG COUNTS:"
-          ]
-          out += numbered([
-              f"<{tag}>: {count}"
-              for tag, count in parser.tags.most_common()
-          ])
-
-          out += section("02. HTML STRUCTURE")
-          out += ["DOCUMENT HEADINGS:"]
-          out += numbered([
-              f"{tag.upper()} | index.html:{line}"
-              for tag, line in parser.headings
-          ])
-          out += ["", "IMPORTANT ELEMENTS:"]
-
-          for element in parser.elements:
-              if element["tag"] in (
-                  "html", "body", "main", "header", "footer",
-                  "nav", "aside", "section", "article", "dialog",
-                  "canvas", "form"
-              ):
-                  description = f"<{element['tag']}>"
-                  if element["id"]:
-                      description += f" #{element['id']}"
-                  if element["classes"]:
-                      description += " ." + ".".join(element["classes"][:5])
-                  if element["text"]:
-                      description += " | " + clean(element["text"])[:100]
-                  out.append(f"- index.html:{element['line']} | {description}")
-
-          out += ["", "ALL UNIQUE IDS:"]
-          out += numbered([
-              f"#{ident} | {tag} | index.html:{line}"
-              for ident, line, tag in parser.ids
-          ])
-
-          out += ["", "CSS CLASSES:"]
-          out += numbered([
-              f".{name} | used {count} time(s)"
-              for name, count in parser.classes.most_common()
-          ])
-
-          out += section("03. COMPONENT INVENTORY")
-          out += [
-              "Categories are inferred from semantic tags, attributes and naming.",
-              "Confidence indicates the strength of the evidence, not certainty.",
-              ""
-          ]
-
-          for item in components:
-              out.append(
-                  f"[{item['confidence']}] {item['category']} | "
-                  f"<{item['tag']}> | index.html:{item['line']}"
-              )
-              if item["id"]:
-                  out.append(f"  ID: #{item['id']}")
-              if item["classes"]:
-                  out.append(f"  Classes: {', '.join(item['classes'])}")
-              if item["text"]:
-                  out.append(f"  Text: {item['text']}")
-              if item["clues"]:
-                  out.append(f"  Evidence: {', '.join(item['clues'])}")
-
-          out += section("04. JAVASCRIPT FUNCTIONS")
-          seen_functions = set()
-
-          for name, filename, line in sorted(functions):
-              key = (name, filename, line)
-              if key in seen_functions:
-                  continue
-              seen_functions.add(key)
-              out.append(f"- {name}() | {filename}:{line}")
-
-          if not functions:
-              out.append("No functions detected.")
-
-          out += ["", "FUNCTION NAME INDEX:"]
-          out += numbered(sorted(function_names))
-
-          out += ["", "POSSIBLE FUNCTION REFERENCES:"]
-          out += [
-              f"- {name}() has detected call references near lines: " +
-              ", ".join(map(str, sorted(lines)[:20]))
-              for name, lines in sorted(function_calls.items())
-          ]
-
-          out += [
-              "",
-              "RELATIONSHIP LIMITATION:",
-              "Call references are heuristic. They do not prove execution order,",
-              "successful execution, or complete dependency relationships."
-          ]
-
-          out += section("05. EVENTS AND INTERACTIONS")
-          out += ["JAVASCRIPT EVENTS:"]
-
-          out += numbered([
-              f"{event} | {kind} | {filename}:{line}"
-              for event, filename, line, kind in events
-          ])
-
-          out += ["", "INLINE HTML EVENTS:"]
-
-          out += numbered([
-              f"{event}=\"{value}\" | <{tag}> | index.html:{line}"
-              for event, value, tag, line in parser.inline_events
-          ])
-
-          out += ["", "INTERACTIVE CONTROLS:"]
-
-          out += numbered([
-              f"<{c['tag']}> | type={c['type']} | "
-              f"id={c['id']} | name={c['name']} | "
-              f"{c['text']} | index.html:{c['line']}"
-              for c in parser.controls
-          ])
-
-          out += ["", "FORMS:"]
-
-          for form in parser.forms:
-              out.append(
-                  f"- Form at index.html:{form['line']} | "
-                  f"ID={form['id']} | method={form['method']} | "
-                  f"action={form['action']}"
-              )
-              for field in form["fields"]:
-                  out.append(
-                      f"  - {field['tag']} | {field['name']} | "
-                      f"{field['type']} | line {field['line']}"
-                  )
-
-          out += section("06. CSS ARCHITECTURE")
-          out += ["SELECTORS:"]
-
-          out += numbered([
-              f"{selector} | {filename}:{line}"
-              for selector, filename, line in css_selectors
-          ])
-
-          out += ["", "CSS VARIABLES:"]
-
-          out += numbered([
-              f"{name}: {value} | {filename}:{line}"
-              for name, value, filename, line in css_variables
-          ])
-
-          out += ["", "MEDIA QUERIES:"]
-
-          out += numbered([
-              f"{query} | {filename}:{line}"
-              for query, filename, line in media_queries
-          ])
-
-          out += ["", "CSS ANIMATIONS:"]
-
-          out += numbered([
-              f"@keyframes {name} | {filename}:{line}"
-              for name, filename, line in animations
-          ])
-
-          out += section("07. STORAGE AND DATA")
-          out += numbered([
-              f"{name} | {filename}:{line}"
-              for name, filename, line in storage
-          ])
-
-          if not storage:
-              out.append("No known browser storage references detected.")
-
-          out += section("08. NETWORK AND EXTERNAL SERVICES")
-          out += numbered([
-              f"{name} | {filename}:{line}"
-              for name, filename, line in network
-          ])
-
-          out += ["", "EXTERNAL URL REFERENCES:"]
-          out += numbered(sorted(external))
-
-          out += section("09. ASSETS AND DEPENDENCIES")
-          out += ["HTML ASSETS:"]
-
-          out += numbered([
-              f"<{tag}> {attr}={value} | index.html:{line}"
-              for tag, attr, value, line in parser.assets
-          ])
-
-          out += ["", "DEPENDENCY REFERENCES:"]
-
-          out += numbered([
-              f"{kind}: {value} | {status} | index.html:{line}"
-              if origin == TARGET else
-              f"{kind}: {value} | {status} | {relative(origin)}:{line}"
-              for kind, value, status, line in dependencies
-          ])
-
-          out += ["", "ANALYZED SOURCE FILES:"]
-
-          out += numbered([
-              f"{relative(path)} | {len(content.splitlines())} lines | "
-              f"{len(content.encode('utf-8'))} bytes"
-              for path, content in sources.items()
-          ])
-
-          out += section("10. NAVIGATION AND REFERENCES")
-          out += ["LINKS:"]
-
-          out += numbered([
-              f"{href} | index.html:{line}"
-              for href, line in parser.links
-          ])
-
-          out += ["", "INTERNAL ANCHORS:"]
-
-          out += numbered([
-              f"{href} | index.html:{line}"
-              for href, line in parser.links if href.startswith("#")
-          ])
-
-          out += section("11. DIAGNOSTICS")
-          out += [
-              f"Total detected warnings: {len(diagnostics)}",
-              ""
-          ]
-
-          if diagnostics:
-              out += numbered(diagnostics, 1000)
-          else:
-              out.append("No issues detected by the available static checks.")
-
-          out += section("12. LIMITATIONS AND ANALYSIS NOTES")
-          out += [
-              "- Static analysis cannot fully understand runtime behavior.",
-              "- Function call relationships are approximate.",
-              "- Dynamically generated HTML may not appear in the element inventory.",
-              "- Dynamic imports and computed file paths may be missed.",
-              "- Minified or obfuscated JavaScript can reduce detection accuracy.",
-              "- CSS selector parsing is heuristic and does not replace a CSS parser.",
-              "- External services may be used indirectly by libraries.",
-              "- A detected API reference does not prove that a request succeeds.",
-              "- Component categories are inferred, not guaranteed descriptions.",
-              "- Line numbers are approximate for extracted inline code.",
-              "- Only index.html and discovered local dependencies are analyzed.",
-              "",
-              "RECOMMENDED AI WORKFLOW:",
-              "1. Read this map to locate relevant components and functions.",
-              "2. Open the original source around the referenced line numbers.",
-              "3. Trace related functions, selectors and event handlers.",
-              "4. Check dependencies before changing shared behavior.",
-              "5. Preserve unrelated functionality.",
-              "6. Verify the result in the actual browser.",
-              "",
-              "END OF PROJECT INTELLIGENCE MAP"
-          ]
-
-          result = "\n".join(out) + "\n"
-          OUTPUT.write_text(result, encoding="utf-8")
-
-          print("Intelligence map generated.")
-          print(f"Output: {OUTPUT.name}")
-          print(f"Files analyzed: {len(sources)}")
-          print(f"Functions: {len(functions)}")
-          print(f"Components: {len(components)}")
-          print(f"Diagnostics: {len(diagnostics)}")
-          PY
-
-      - name: Commit and push intelligence map
+                }
+              }
+              for (const g of commentGroups(html.comments)) { const t = bannerTitle(g.text); if (t) htmlParts.push({ line: g.line, text: `${g.line} ${t}` }); }
+              for (const [id, ls] of ids) if (ls.size > 1) errors.push(`id duplicado #${id}: líneas ${cap([...ls], 5)}`);
+              for (const s of html.stray.slice(0, 4)) checks.push(`</${s.tag}> sin apertura en ${s.line}`);
+            }
+            for (const f of doc.js) if (!scripts.some(s => s.file === f)) addScript({ file: f, src: doc.read(f), offset: 0, module: /\.mjs$/.test(f), line: 1, external: true });
+            for (const f of doc.css) { parseCSS(doc.read(f), 0, css); css.urls.splice(0).forEach(u => addResource(u.ref, f, u.line, 'css')); }
+            scripts.sort((a, b) => a.order - b.order);
+
+            // ----- 2. parsear -----
+            for (const s of scripts) {
+              s.comments = [];
+              const lines = s.src.split('\n').length;
+              if (s.src.length > 3000 && s.src.length / lines > 400) { checks.push(`${at(s.file, s.line)}: código minificado, no indexado`); continue; }
+              const parse = sourceType => { s.comments.length = 0; return acorn.parse(s.src, { ecmaVersion: 'latest', sourceType, locations: true, allowHashBang: true, onComment: s.comments }); };
+              try { s.ast = parse(s.module ? 'module' : 'script'); }
+              catch (e) {
+                if (!s.module && s.external && /import|export/.test(e.message)) { try { s.ast = parse('module'); s.module = true; continue; } catch (_) { /* se informa abajo */ } }
+                const msg = e.message.replace(/\s*\(\d+:\d+\)$/, '');
+                if (/stack|recursion/i.test(msg)) checks.push(`${at(s.file, s.line)}: script demasiado anidado para analizarlo (no es un error tuyo); solo lista de funciones`);
+                else errors.push(`SyntaxError en ${at(s.file, s.offset + (e.loc?.line || 1))} col ${(e.loc?.column || 0) + 1}: ${msg} → ese script NO se ejecuta`);
+                s.broken = true;
+              }
+            }
+
+            const libs = [];
+            const isLibrary = (st, src) => {
+              if (st.type !== 'ExpressionStatement') return false;
+              let e = st.expression;
+              while (e.type === 'UnaryExpression') e = e.argument;
+              return e.type === 'CallExpression' && /define\.amd/.test(src.slice(st.start, st.start + 1500) + src.slice(Math.max(st.start, st.end - 1500), st.end));
+            };
+            for (const s of scripts) if (s.ast) {
+              s.body = [];
+              s.skip = [];
+              for (const st of s.ast.body) {
+                if (!isLibrary(st, s.src)) { s.body.push(st); continue; }
+                const c = s.comments.filter(c => c.end <= st.start && st.start - c.end < 300).pop();
+                const g = s.src.slice(st.start, st.start + 1500).match(/(?:global|root|self|globalThis|window|exports|factory\(\s*\w+)(?:\.([A-Za-z_$][\w$]*)|\[["']([\w$.-]+)["']\])\s*=/);
+                const title = c && c.value.split('\n').map(l => l.replace(/^[\s*!\/]+|[\s*]+$/g, '')).find(l => /[a-z]{2}/i.test(l));
+                libs.push(`${short(title || g?.[1] || g?.[2] || '?', 28)} ${at(s.file, s.offset + st.loc.start.line)}-${s.offset + st.loc.end.line}`);
+                s.skip.push([st.start, st.end]);
+              }
+            }
+
+            // ----- 3. ámbitos y declaraciones -----
+            let cur = null;
+            function bind(scope, name, b) {
+              const old = scope.vars.get(name);
+              if (old) { if (!old.init && b.init) { old.init = b.init; old.node = b.node; old.script = cur; } return old; }
+              Object.assign(b, { scope, app: scope.app, name, script: cur });
+              scope.vars.set(name, b);
+              bindings.push(b);
+              return b;
+            }
+            let dynGlobals = false;
+            function exportGlobal(name, value, node, scope) {
+              if (!G.vars.has(name)) bind(G, name, { kind: 'implicit', node, init: value, evalScope: scope });
+            }
+            function declare(n, scope, fnScope, parent, grand) {
+              if (isFn(n)) {
+                if (n.type === 'FunctionDeclaration' && n.id) bind(fnScope, n.id.name, { kind: 'func', node: n });
+                const s = new Scope(scope, scope.app && isWrapper(n, parent, grand));
+                SCOPE.set(n, s);
+                if (n.type === 'FunctionExpression' && n.id) bind(s, n.id.name, { kind: 'fexpr', node: n });
+                for (const p of n.params) { for (const id of patternIds(p)) bind(s, id.name, { kind: 'param' }); declare(p, s, s, n, parent); }
+                if (n.body.type === 'BlockStatement') for (const c of n.body.body) declare(c, s, s, n.body, n);
+                else declare(n.body, s, s, n, parent);
+                return;
+              }
+              if (/^(BlockStatement|StaticBlock|ForStatement|ForInStatement|ForOfStatement|SwitchStatement|CatchClause)$/.test(n.type)) {
+                const s = new Scope(scope, scope.app);
+                SCOPE.set(n, s);
+                if (n.type === 'CatchClause') for (const id of patternIds(n.param)) bind(s, id.name, { kind: 'param' });
+                for (const c of children(n)) declare(c, s, fnScope, n, parent);
+                return;
+              }
+              if (n.type === 'VariableDeclaration') {
+                const target = n.kind === 'var' ? fnScope : scope;
+                for (const d of n.declarations) {
+                  for (const id of patternIds(d.id)) bind(target, id.name, { kind: n.kind, node: d, init: d.id.type === 'Identifier' ? d.init : null });
+                  if (d.init) declare(d.init, scope, fnScope, d, n);
+                }
+                return;
+              }
+              if (n.type === 'ClassDeclaration' && n.id) bind(scope, n.id.name, { kind: 'class', node: n });
+              if (n.type === 'ImportDeclaration') { for (const sp of n.specifiers) bind(scope, sp.local.name, { kind: 'import' }); return; }
+              if (n.type === 'AssignmentExpression') {
+                const mp = memberPath(n.left);
+                if (mp && mp.length === 2 && /^(window|globalThis)$/.test(mp[0]) && !/^on/.test(mp[1])) exportGlobal(mp[1], n.operator === '=' ? n.right : null, n, scope);
+                else if (n.left.type === 'MemberExpression' && n.left.computed && /^(window|globalThis|self)$/.test(n.left.object.name)) dynGlobals = true;
+              }
+              if (n.type === 'CallExpression' && cleanPath(memberPath(n.callee)) === 'Object.assign' && /^(window|globalThis|self)$/.test(n.arguments[0]?.name)) {
+                for (const o of n.arguments.slice(1)) {
+                  if (o.type !== 'ObjectExpression') { dynGlobals = true; continue; }
+                  for (const p of o.properties) if (p.type === 'Property') exportGlobal(keyName(p), p.value, n, scope);
+                }
+              }
+              for (const c of children(n)) declare(c, scope, fnScope, n, parent);
+            }
+            for (const s of scripts) if (s.ast) {
+              cur = s;
+              s.scope = s.module ? new Scope(G, true) : G;
+              for (const st of s.body) declare(st, s.scope, s.scope, s.ast, null);
+            }
+
+            // ----- 4. funciones (registros) -----
+            function classNameOf(n, parent) {
+              if (n.id) return n.id.name;
+              if (parent?.type === 'VariableDeclarator') return parent.id.name;
+              if (parent?.type === 'AssignmentExpression') return cleanPath(memberPath(parent.left)) || 'clase';
+              return 'clase';
+            }
+            const idProp = o => {
+              const p = o.properties.find(q => q.type === 'Property' && !q.computed && /^(id|key|name|nombre|type)$/.test(keyName(q)) && q.value.type === 'Literal');
+              return p ? String(p.value.value).replace(/[^\wáéíóúñÁÉÍÓÚÑ]+/g, '_').slice(0, 24) : null;
+            };
+            // nombre del objeto/array literal que está en anc[i]
+            function objectName(anc, i) {
+              const o = anc[i], p = anc[i - 1];
+              if (!p) return null;
+              if (p.type === 'VariableDeclarator') return p.id.name || null;
+              if (p.type === 'AssignmentExpression') return cleanPath(memberPath(p.left));
+              if (p.type === 'Property') { const up = objectName(anc, i - 2); return (up ? up + '.' : '') + keyName(p); }
+              if (p.type === 'ArrayExpression') return (objectName(anc, i - 1) || 'lista') + '.' + ((o.type === 'ObjectExpression' && idProp(o)) || p.elements.indexOf(o));
+              if (p.type === 'CallExpression' || p.type === 'NewExpression') {
+                const callee = cleanPath(memberPath(p.callee));
+                if (callee === 'Object.assign' && p.arguments[0] !== o) return cleanPath(memberPath(p.arguments[0]));
+                if (callee === 'Object.freeze') return objectName(anc, i - 1);
+                const id = o.type === 'ObjectExpression' && idProp(o);
+                return callee ? callee + (id ? '.' + id : '') : null;
+              }
+              if (p.type === 'ReturnStatement') {
+                let j = i - 1;
+                while (j >= 0 && !isFn(anc[j])) j--;
+                if (j > 1 && anc[j - 1].type === 'CallExpression' && anc[j - 1].callee === anc[j] && anc[j - 2].type === 'VariableDeclarator') return anc[j - 2].id.name;
+              }
+              return null;
+            }
+            function funcInfo(n, anc, ctx) {
+              const p = anc[anc.length - 1];
+              if (n.type === 'FunctionDeclaration') return { name: n.id ? n.id.name : 'default', kind: 'decl' };
+              if (p.type === 'VariableDeclarator' && p.init === n && p.id.type === 'Identifier') return { name: p.id.name, kind: 'var' };
+              const asg = p.type === 'LogicalExpression' && anc[anc.length - 2]?.type === 'AssignmentExpression' ? anc[anc.length - 2] : p;
+              if (asg.type === 'AssignmentExpression' && (asg.right === n || asg.right === p)) {
+                const mp = memberPath(asg.left);
+                if (mp) {
+                  const global = mp.length > 1 && /^(window|self|globalThis)$/.test(mp[0]) && !ctx.scope.find(mp[0]);
+                  if (mp.length > 1 && /^on[a-z]+$/.test(mp[mp.length - 1])) return { name: '@', kind: 'handler', type: mp[mp.length - 1].slice(2), targetExpr: asg.left.object };
+                  if (mp[0] === 'this' && ctx.owner) return { name: ctx.owner + '.' + mp.slice(1).join('.'), kind: 'method', owner: ctx.owner };
+                  const name = global || !/^(window|self|globalThis)$/.test(mp[0]) ? cleanPath(mp) : mp.filter(x => x !== 'prototype').join('.');
+                  const owner = name.includes('.') ? name.slice(0, name.lastIndexOf('.')) : null;
+                  return { name, kind: 'assign', owner, global, local: mp[0] === 'this' };
+                }
+              }
+              if ((p.type === 'MethodDefinition' || p.type === 'PropertyDefinition') && p.value === n) {
+                const owner = classNameOf(anc[anc.length - 3], anc[anc.length - 4]);
+                const acc = p.kind === 'get' || p.kind === 'set';
+                return { name: `${owner}.${acc ? p.kind + ' ' : ''}${keyName(p)}`, kind: acc ? p.kind : 'method', owner };
+              }
+              if (p.type === 'Property' && p.value === n) {
+                const owner = objectName(anc, anc.length - 2);
+                const acc = p.kind === 'get' || p.kind === 'set';
+                const k = (acc ? p.kind + ' ' : '') + keyName(p);
+                return { name: owner ? owner + '.' + k : k, kind: acc ? p.kind : 'prop', owner };
+              }
+              if (n.id) return { name: n.id.name, kind: 'expr' };
+              if (p.type === 'CallExpression' && p.arguments.includes(n)) {
+                const c = p.callee, method = c.type === 'MemberExpression' ? c.property.name : c.name;
+                if (/^(addEventListener|on|once)$/.test(method) && p.arguments[1] === n && p.arguments[0].type === 'Literal')
+                  return { name: '@', kind: 'handler', type: String(p.arguments[0].value), targetExpr: c.type === 'MemberExpression' ? c.object : null };
+                if (/^(setTimeout|setInterval|requestAnimationFrame)$/.test(method) && n.loc.end.line - n.loc.start.line >= 10) return { name: '@', kind: 'timer', type: method };
+              }
+              return null;
+            }
+            function branchOf(anc, n) {
+              const out = [], chain = anc.concat(n);
+              for (let i = 0; i < chain.length - 1; i++) {
+                const a = chain[i], c = chain[i + 1];
+                if (a.type === 'IfStatement' || a.type === 'ConditionalExpression') out.push([a, c === a.alternate ? 1 : c === a.consequent ? 0 : 2]);
+                else if (a.type === 'SwitchStatement' && c.type === 'SwitchCase') out.push([a, a.cases.indexOf(c)]);
+                else if (a.type === 'TryStatement' && c === a.handler) out.push([a, 1]);
+                else if ((a.type === 'LogicalExpression' || (a.type === 'AssignmentExpression' && /^(\|\||&&|\?\?)=$/.test(a.operator))) && c === a.right) out.push([a, 0]);
+              }
+              return out;
+            }
+            function hint(v) {
+              for (let l of v.split('\n')) {
+                l = l.replace(/^[\s*\/]+|[\s*]+$/g, '').trim();
+                if (!l || l.startsWith('@')) continue;
+                if (/([=═─━*#~_-])\1{3,}|[;{}]$|^(const|let|var|if|for|return|function)\b/.test(l) || !/[a-záéíóúñ]{3}/i.test(l)) return null;
+                return short(l, 48);
+              }
+              return null;
+            }
+            function commentFor(s, n, anc) {
+              let i = anc.length - 1, stmt = n;
+              while (i >= 0 && !/^(Program|BlockStatement|ClassBody|ObjectExpression|SwitchCase|ArrayExpression)$/.test(anc[i].type)) stmt = anc[i--];
+              const cm = s.comments;
+              let lo = 0, hi = cm.length;
+              while (lo < hi) { const m = (lo + hi) >> 1; if (cm[m].end <= stmt.start) lo = m + 1; else hi = m; }
+              const prev = cm[lo - 1];
+              if (prev && /^\s*$/.test(s.src.slice(prev.end, stmt.start))) { const h = hint(prev.value); if (h) return h; }
+              let j = lo;
+              while (cm[j] && cm[j].start < n.start) j++;
+              return cm[j] && cm[j].loc.start.line === n.loc.start.line && cm[j].start < n.end ? hint(cm[j].value) : null;
+            }
+            function domAlias(b, fn) {
+              const p = fn.params?.[0];
+              if (!p || p.type !== 'Identifier') return;
+              let e = fn.body;
+              if (e.type === 'BlockStatement') { if (e.body.length !== 1 || e.body[0].type !== 'ReturnStatement') return; e = e.body[0].argument; }
+              if (!e || e.type !== 'CallExpression' || e.callee.type !== 'MemberExpression') return;
+              const a = e.arguments[0], m = e.callee.property.name;
+              if (!a || a.type !== 'Identifier' || a.name !== p.name) return;
+              if (m === 'getElementById') b.domAlias = 'id'; else if (/^querySelector/.test(m)) b.domAlias = 'sel';
+            }
+            function makeRecord(o) {
+              const r = Object.assign({ id: records.length, calls: new Set(), maybe: new Set(), writes: new Map(), ids: new Set(), classes: new Set(), sounds: new Set(), cases: new Set(), aliases: [], branch: [] }, o);
+              records.push(r);
+              if (!groups.has(r.key)) groups.set(r.key, []);
+              groups.get(r.key).push(r);
+              return r;
+            }
+            const boundIn = new Map();
+            for (const b of bindings) if (b.app) push(boundIn, b.name, b.scope);
+            const ns = b => b && b.scope !== G && boundIn.get(b.name)?.size > 1 ? '¤' + b.scope.id : '';
+            function register(n, info, anc, ctx, wrap) {
+              const s = ctx.script, id = records.length;
+              const base = { parent: ctx.parentRec, kind: info.kind, name: info.name, owner: info.owner || null, script: s, file: s.file, line: s.offset + n.loc.start.line, end: s.offset + n.loc.end.line, wrap, runtime: ctx.runtime, type: info.type, targetExpr: info.targetExpr, branch: branchOf(anc, n), comment: commentFor(s, n, anc) };
+              let app, key, b = null;
+              if (info.kind === 'handler' || info.kind === 'timer') { key = '@' + id; app = !ctx.runtime; base.name = '@' + info.type; }
+              else if (/^(prop|method|get|set)$/.test(info.kind) || (info.kind === 'assign' && info.name.includes('.'))) {
+                const rootB = info.owner ? (info.global ? G : ctx.scope).find(info.name.split('.')[0]) : null;
+                app = info.owner && !info.local ? (rootB ? rootB.app : true) : false;
+                key = app ? info.name + ns(rootB) : info.name + '#' + id;
+              } else {
+                b = info.kind === 'expr' ? SCOPE.get(n)?.vars.get(info.name) : (info.global ? G : ctx.scope).find(info.name);
+                if (!b && info.kind === 'assign') b = bind(G, info.name, { kind: 'implicit', node: n });
+                app = info.kind === 'expr' ? false : b ? b.app : !ctx.runtime;
+                key = app ? info.name + ns(b) : info.name + '#' + id;
+                if (b) { b.fnKey = key; if (isFn(n)) domAlias(b, n); }
+              }
+              return makeRecord(Object.assign(base, { key, app }));
+            }
+            function collect(n, anc, ctx) {
+              let c = ctx;
+              if (SCOPE.has(n)) c = { ...c, scope: SCOPE.get(n) };
+              if (isFn(n)) {
+                const wrap = isWrapper(n, anc[anc.length - 1], anc[anc.length - 2]);
+                const info = funcInfo(n, anc, ctx);
+                if (info) {
+                  const rec = register(n, info, anc, ctx, wrap);
+                  RECORD.set(n, rec);
+                  c = { ...c, owner: info.owner || c.owner, runtime: c.runtime || !wrap, parentRec: wrap ? c.parentRec : rec };
+                } else if (!wrap) c = { ...c, runtime: true };
+              } else if (n.type === 'ClassDeclaration' || n.type === 'ClassExpression') {
+                const name = classNameOf(n, anc[anc.length - 1]);
+                register(n, { name, kind: 'class' }, anc, ctx, false);
+                c = { ...c, owner: name };
+              }
+              anc.push(n);
+              for (const k of children(n)) collect(k, anc, c);
+              anc.pop();
+            }
+            for (const s of scripts) if (s.ast) for (const st of s.body) collect(st, [s.ast], { script: s, scope: s.scope, runtime: false, owner: null, parentRec: null });
+
+            // índice de métodos para resolver obj.metodo() cuando solo existe uno con ese nombre
+            const methods = new Map();
+            for (const r of records) if (r.owner && /^(method|prop|assign)$/.test(r.kind)) push(methods, r.name.slice(r.owner.length + 1), r.key);
+
+            // ----- 5. relaciones -----
+            function literalOf(e, scope, d = 0) {
+              if (!e) return null;
+              if (e.type === 'Literal') return typeof e.value === 'string' ? e.value : null;
+              if (e.type === 'TemplateLiteral') return e.quasis.map(q => q.value.cooked ?? q.value.raw).join('*');
+              if (e.type === 'BinaryExpression' && e.operator === '+' && d < 20) {
+                const a = literalOf(e.left, scope, d + 1), b = literalOf(e.right, scope, d + 1);
+                return a === null && b === null ? null : (a ?? '*') + (b ?? '*');
+              }
+              if (e.type === 'Identifier' && d < 3) { const b = scope.find(e.name); if (b && b.kind === 'const' && b.init) return literalOf(b.init, b.scope, d + 1); }
+              return null;
+            }
+            // selector si la expresión busca en el DOM; '' si es un nodo/recurso sin selector; null si no es DOM
+            function domQuery(e, scope) {
+              if (!e) return null;
+              if (e.type === 'CallExpression') {
+                const c = e.callee.type === 'ChainExpression' ? e.callee.expression : e.callee;
+                const m = c.type === 'MemberExpression' ? c.property.name : c.name;
+                const a = literalOf(e.arguments[0], scope);
+                if (m === 'getElementById') return '#' + (a || '*');
+                if (m === 'querySelector' || m === 'querySelectorAll') return a || '*';
+                if (m === 'getElementsByClassName') return '.' + (a || '*');
+                if (m === 'createElement' || m === 'getContext' || m === 'cloneNode') return '';
+                if (c.type === 'Identifier') { const b = scope.find(c.name); if (b?.domAlias) return b.domAlias === 'id' ? '#' + (a || '*') : a || '*'; }
+              }
+              if (e.type === 'NewExpression' && /^(Image|Audio)$/.test(e.callee.name)) return '';
+              if (e.type === 'MemberExpression') { const mp = memberPath(e); if (mp && mp[0] === 'document') return ''; }
+              return null;
+            }
+            function classify(b, init, scope) {
+              if (init.type === 'LogicalExpression') init = init.left;
+              const q = domQuery(init, scope);
+              if (q !== null) { b.dom = true; if (q) b.domSel = q; return; }
+              if (init.type === 'NewExpression' && init.callee.type === 'Identifier') b.newOf = init.callee.name;
+              if (init.type === 'MemberExpression') {
+                const mp = memberPath(init);
+                if (mp && mp.length > 1) { const root = scope.find(mp[0]); if (root && root.app && !root.dom && !root.fnKey) b.aliasPath = mp; }
+              }
+            }
+            for (const b of bindings) if (b.init) classify(b, b.init, b.scope);
+
+            // window.x = local  /  Object.assign(window, {x})
+            for (const b of bindings) if (b.scope === G && !b.fnKey && b.evalScope && b.init?.type === 'Identifier') {
+              const v = b.evalScope.find(b.init.name);
+              if (v?.fnKey) b.fnKey = v.fnKey;
+            }
+            function returned(fn) {
+              if (fn.body.type !== 'BlockStatement') return fn.body.type === 'ObjectExpression' ? [fn.body] : [];
+              const out = [];
+              const scan = n => {
+                if (isFn(n)) return;
+                if (n.type === 'ReturnStatement' && n.argument) {
+                  const v = n.argument.type === 'Identifier' ? SCOPE.get(fn)?.find(n.argument.name)?.init : n.argument;
+                  if (v?.type === 'ObjectExpression') out.push(v);
+                }
+                children(n).forEach(scan);
+              };
+              fn.body.body.forEach(scan);
+              return out;
+            }
+            function exportOf(b, prop) {
+              if (b.exports === undefined) {
+                b.exports = null;
+                const e = b.init, iife = e?.type === 'CallExpression' && isFn(e.callee);
+                const objs = iife ? returned(e.callee) : e?.type === 'ObjectExpression' ? [e] : [];
+                const scope = iife ? SCOPE.get(e.callee) : b.evalScope || b.scope;
+                for (const o of objs) for (const p of o.properties) if (p.type === 'Property' && p.value.type === 'Identifier') {
+                  const v = scope.find(p.value.name);
+                  if (v?.fnKey) (b.exports ||= new Map()).set(keyName(p), v.fnKey);
+                }
+              }
+              return b.exports?.get(prop) || null;
+            }
+            function moduleExports(t) {
+              const out = new Map();
+              const add = (ext, local) => { const k = t.scope.find(local)?.fnKey; if (k) out.set(ext, k); };
+              for (const st of t.body) {
+                const d = st.declaration;
+                if (st.type === 'ExportNamedDeclaration') {
+                  if (d?.id) add(d.id.name, d.id.name);
+                  else for (const v of d?.declarations || []) if (v.id.name) add(v.id.name, v.id.name);
+                  if (!st.source) for (const sp of st.specifiers) add(sp.exported.name, sp.local.name);
+                } else if (st.type === 'ExportDefaultDeclaration') {
+                  if (d.id) add('default', d.id.name); else if (d.type === 'Identifier') add('default', d.name);
+                }
+              }
+              return out;
+            }
+            for (const s of scripts) if (s.ast) for (const st of s.body) {
+              if (st.type !== 'ImportDeclaration' || !String(st.source.value).startsWith('.')) continue;
+              const file = path.posix.join(path.posix.dirname(s.file), st.source.value);
+              const t = scripts.find(x => x.ast && (x.file === file || x.file === file + '.js'));
+              if (!t) continue;
+              const exported = moduleExports(t);
+              for (const sp of st.specifiers) {
+                const b = s.scope.vars.get(sp.local.name);
+                if (!b) continue;
+                if (sp.type === 'ImportNamespaceSpecifier') b.exports = exported;
+                else { const k = exported.get(sp.type === 'ImportDefaultSpecifier' ? 'default' : sp.imported.name); if (k) b.fnKey = k; }
+              }
+            }
+            function resolve(e, ctx, d = 0) {
+              const none = { keys: [] };
+              if (!e || d > 4) return none;
+              if (e.type === 'ChainExpression') e = e.expression;
+              if (e.type === 'Identifier') {
+                const b = ctx.scope.find(e.name);
+                if (!b) return none;
+                if (b.fnKey) return { keys: [b.fnKey] };
+                const i = b.init;
+                if (i && (i.type === 'Identifier' || i.type === 'MemberExpression' || i.type === 'LogicalExpression' || isBind(i))) {
+                  const r = resolve(isBind(i) ? i.callee.object : i.type === 'LogicalExpression' ? i.left : i, { ...ctx, scope: b.scope }, d + 1);
+                  if (r.keys.length) ctx.rec.aliases.push({ binding: b, key: r.keys[0] });
+                  return r;
+                }
+                return none;
+              }
+              if (isBind(e)) return resolve(e.callee.object, ctx, d + 1);
+              if (e.type !== 'MemberExpression' || e.computed) return none;
+              const prop = e.property.type === 'PrivateIdentifier' ? '#' + e.property.name : e.property.name, obj = e.object;
+              if (/^(call|apply|bind)$/.test(prop)) { const r = resolve(obj, ctx, d + 1); if (r.keys.length) return r; }
+              if (obj.type === 'ThisExpression') {
+                const o = ctx.rec.owner, k = o + '.' + prop, mine = k + (ctx.rec.key?.match(/¤\d+$/)?.[0] || '');
+                if (o && (groups.has(mine) || groups.has(k))) return { keys: [groups.has(mine) ? mine : k] };
+              }
+              if (obj.type === 'Identifier' && /^(window|self|globalThis)$/.test(obj.name) && !ctx.scope.find(obj.name)) return resolve({ type: 'Identifier', name: prop }, { ...ctx, scope: G }, d + 1);
+              const mp = memberPath(e);
+              if (mp) {
+                const full = cleanPath(mp), b = ctx.scope.find(mp[0]);
+                if (groups.has(full + ns(b)) && (!b || b.app)) return { keys: [full + ns(b)] };
+                if (b && mp.length === 2) {
+                  const x = exportOf(b, prop);
+                  if (x) return { keys: [x] };
+                  if (b.newOf) { const k = b.newOf + '.' + prop + ns(b.scope.find(b.newOf)); if (groups.has(k)) return { keys: [k] }; }
+                  if (b.aliasPath) { const k = b.aliasPath.join('.') + '.' + prop + ns(b.scope.find(b.aliasPath[0])); if (groups.has(k)) return { keys: [k] }; }
+                }
+                if ((b && b.dom) || (!b && BUILTIN.has(mp[0]))) return none;
+              }
+              const c = methods.get(prop);
+              return c && c.size === 1 && !COMMON.has(prop) ? { keys: [], maybe: [...c][0] } : none;
+            }
+            function link(e, ctx) {
+              const r = resolve(e, ctx);
+              for (const k of r.keys) { ctx.rec.calls.add(k); referenced.add(k); }
+              if (r.maybe) { ctx.rec.maybe.add(r.maybe); referenced.add(r.maybe); }
+              return r.keys;
+            }
+            function addWrite(rec, root, prop) { if (!rec.writes.has(root)) rec.writes.set(root, new Set()); if (prop) rec.writes.get(root).add(prop); }
+            function write(target, ctx) {
+              let mp = memberPath(target);
+              if (!mp || mp.some(x => x === 'classList' || x === 'style' || x === 'dataset')) return;
+              if (mp[0] === 'this') { if (ctx.rec.owner && mp.length > 1 && !/\.constructor$/.test(ctx.rec.name)) addWrite(ctx.rec, 'this', mp[1]); return; }
+              if (mp.length > 1 && /^(window|self|globalThis)$/.test(mp[0]) && !ctx.scope.find(mp[0])) mp = mp.slice(1);
+              const b = ctx.scope.find(mp[0]);
+              if (!b) { if (!BUILTIN.has(mp[0])) addWrite(ctx.rec, mp[0], mp.slice(1, 3).join('.')); return; }
+              if (b.dom) return;
+              if (b.aliasPath && mp.length > 1) { mp = b.aliasPath.concat(mp.slice(1)); addWrite(ctx.rec, mp[0], mp.slice(1, 3).join('.')); return; }
+              if (!b.app || b.fnKey || b.kind === 'param') return;
+              addWrite(ctx.rec, mp[0], mp.slice(1, 3).join('.'));
+            }
+            function targetOf(e, scope) {
+              if (!e) return 'window';
+              if (e.type === 'ChainExpression') e = e.expression;
+              const q = domQuery(e, scope);
+              if (q) return q;
+              if (e.type === 'Identifier') { const b = scope.find(e.name); return b?.domSel || e.name; }
+              const mp = memberPath(e);
+              return mp ? mp.join('.') : '?';
+            }
+            function addEvent(type, targetExpr, handler, ctx, line) {
+              let keys = [];
+              if (isFn(handler)) { const r = RECORD.get(handler); if (r) keys = [r.key]; }
+              else if (handler) keys = link(handler, ctx);
+              const target = targetOf(targetExpr, ctx.scope);
+              if (isFn(handler) && keys.length) { const r = groups.get(keys[0])[0]; r.target = target; }
+              events.push({ type, target, keys, line, file: ctx.script.file });
+              if (ctx.load && handler?.type === 'Identifier') directRefs.push({ name: handler.name, line, script: ctx.script, scope: ctx.scope, what: `${type} ${target}` });
+            }
+            // qué función ejecuta un on*="nombre()" (se evalúa en el ámbito global)
+            function fromHTML(full) {
+              const [root, prop, more] = full.split('.'), b = G.find(root);
+              if (b) return { key: !prop ? b.fnKey : groups.has(full) ? full : !more ? exportOf(b, prop) : null };
+              if (dynGlobals || libs.length || scripts.some(s => s.module || s.broken)) return { key: groups.has(full) ? full : null };
+              const inner = [...groups.keys()].some(k => k === full || k.startsWith(full + '¤') || k.startsWith(full + '#'));
+              return { key: null, hidden: inner, unknown: !inner && !BUILTIN.has(root) };
+            }
+            const hiddenHandlers = new Map();
+            function str(s, ctx, line) {
+              if (s.length < 2) return;
+              for (const w of s.match(/[A-Za-z_$][\w$]*/g) || []) strWords.add(w);
+              if (s.includes('<') || /^\s*on\w+=/.test(s)) {
+                for (const m of s.matchAll(/(?:^|[\s"'])on[a-z]+\s*=\s*\\?["']\s*(?:return\s+)?(?:window\.)?([A-Za-z_$][\w$.]*)\s*\(/g)) {
+                  const name = m[1];
+                  if (/^(if|for|event|this)$/.test(name.split('.')[0])) continue;
+                  const h = fromHTML(name);
+                  if (h.key) { ctx.rec.calls.add(h.key); referenced.add(h.key); }
+                  else if (h.hidden) hiddenHandlers.set(name, line);
+                  else if (h.unknown) missingHandlers.set(name, line);
+                }
+                for (const m of s.matchAll(/\sid\s*=\s*\\?["']([^"'\\<>]+)/g)) dynIds.add(m[1]);
+                for (const m of s.matchAll(/\sclass\s*=\s*\\?["']([^"'\\<>]+)/g)) m[1].split(/\s+/).forEach(c => htmlClasses.add(c));
+              }
+              if (ASSET.test(s) && /^[\w./*@%-]+([?#].*)?$/.test(s) && s.includes('/')) {
+                if (s.includes('*')) resources.push({ ref: s, pattern: true, from: 'js' }); else addResource(s, ctx.script.file, line, 'js');
+              }
+            }
+            function call(n, ctx) {
+              const rec = ctx.rec, scope = ctx.scope, line = ctx.script.offset + n.loc.start.line;
+              const c = n.callee.type === 'ChainExpression' ? n.callee.expression : n.callee;
+              const mp = memberPath(c), name = mp ? mp.join('.') : '';
+              const method = c.type === 'MemberExpression' ? (c.computed ? '' : c.property.name) : c.name || '';
+              const a = n.arguments, s0 = literalOf(a[0], scope);
+              const q = domQuery(n, scope);
+              if (q && s0) {
+                if (q.startsWith('#') && /^#[\w*-]+$/.test(q)) { rec.ids.add(q.slice(1)); if (!idRefs.has(q.slice(1))) idRefs.set(q.slice(1), at(ctx.script.file, line)); }
+                else { for (const m of q.matchAll(/#([\w-]+)/g)) rec.ids.add(m[1]); if (!selRefs.has(q)) selRefs.set(q, at(ctx.script.file, line)); }
+              }
+              if (method === 'closest' && s0) for (const m of s0.matchAll(/#([\w-]+)/g)) rec.ids.add(m[1]);
+              const linked = link(c, ctx);
+              if (c.type === 'MemberExpression' && c.computed) rec.dyn = true;
+              for (const x of a) if (x.type === 'Identifier' || x.type === 'MemberExpression') link(x, ctx);
+              if (c.type === 'Identifier' && !linked.length && !scope.find(c.name) && !BUILTIN.has(c.name)) unknownCalls.set(c.name, at(ctx.script.file, line));
+              if (method === 'addEventListener' && a[1]) addEvent(s0 || '?', c.type === 'MemberExpression' ? c.object : null, a[1], ctx, line);
+              else if ((method === 'on' || method === 'once') && s0 && isFn(a[1])) addEvent(s0, c.object, a[1], ctx, line);
+              if (ctx.load && /^(setInterval|setTimeout|requestAnimationFrame)$/.test(method) && a[0]?.type === 'Identifier') directRefs.push({ name: a[0].name, line, script: ctx.script, scope, what: method });
+              if (/^(forEach|map)$/.test(method) && isFn(a[0]) && c.type === 'MemberExpression') {
+                const sel = domQuery(c.object, scope) || (c.object.type === 'Identifier' && scope.find(c.object.name)?.domSel);
+                const p = a[0].params[0];
+                if (sel && p?.type === 'Identifier') { const b = SCOPE.get(a[0])?.vars.get(p.name); if (b) { b.dom = true; b.domSel = sel; } }
+              }
+              if (/classList\.(add|toggle|replace)$/.test(name)) for (const x of a) { const v = literalOf(x, scope); if (v) rec.classes.add(v); }
+              if (SOUND.test(method)) rec.sounds.add(short(s0 || method, 20));
+              const st = name.match(/(?:^|\.)(localStorage|sessionStorage)\.(getItem|setItem|removeItem)$/);
+              if (st) push(storage, `${st[1]} «${short(s0 ?? '?', 30)}»`, rec);
+              if (name === 'indexedDB.open') push(storage, `IndexedDB «${short(s0 ?? '?', 30)}»`, rec);
+              if (name === 'fetch' && a[0]) { push(net, `fetch ${short(s0 ?? '?', 40)}`, rec); if (s0 && !s0.includes('://') && !s0.includes('*') && ASSET.test(s0)) addResource(s0, ctx.script.file, line, 'js'); }
+              if (/^(ref|collection)$/.test(method) && s0 && [...externalLibs].some(u => /firebase/i.test(u))) push(net, `Firebase «${short(s0, 30)}»`, rec);
+              if (MUTATORS.has(method) && c.type === 'MemberExpression' && !linked.length) write(c.object, ctx);
+              if (name === 'Object.assign' && a[0]) write(a[0], ctx);
+            }
+            const anc = [], guarded = new Set();
+            // clave de la función (global o de la app) que se está reasignando
+            function assignedKey(mp, ctx) {
+              const global = mp.length > 1 && /^(window|self|globalThis)$/.test(mp[0]) && !ctx.scope.find(mp[0]);
+              const p = (global ? mp.slice(1) : mp).filter(x => x !== 'prototype');
+              const b = (global ? G : ctx.scope).find(p[0]);
+              if (p.length === 1) return b?.fnKey && groups.has(b.fnKey) ? b.fnKey : null;
+              const k = p.join('.') + ns(b);
+              return groups.has(k) && (!b || b.app) ? k : null;
+            }
+            function reassign(n, ctx) {
+              const mp = memberPath(n.left), key = mp && mp[0] !== 'this' && assignedKey(mp, ctx);
+              if (!key) return;
+              const rhs = n.right, base = { name: groups.get(key)[0].name, key, app: true, owner: null, script: ctx.script, file: ctx.script.file, line: ctx.script.offset + n.loc.start.line, end: ctx.script.offset + n.loc.end.line, runtime: !ctx.load, branch: branchOf(anc.slice(0, -1), n) };
+              if (rhs.type === 'CallExpression' && !isBind(rhs)) {
+                if (rhs.arguments.some(x => { const p = memberPath(x); return p && assignedKey(p, ctx) === key; })) makeRecord({ ...base, kind: 'wrapcall' });
+              } else if (rhs.type === 'Identifier' || rhs.type === 'MemberExpression') {
+                const to = resolve(rhs, { ...ctx, rec: { ...ctx.rec, aliases: [] } }).keys[0];
+                // restaurar una copia guardada (foo = _orig) no es un parche
+                if (to && to !== key) makeRecord({ ...base, kind: 'swap', to });
+              }
+            }
+            function visit(n, ctx) {
+              const line = () => ctx.script.offset + n.loc.start.line;
+              switch (n.type) {
+                case 'Identifier': { const b = ctx.scope.find(n.name); if (b?.fnKey) referenced.add(b.fnKey); break; }
+                case 'CallExpression': call(n, ctx); break;
+                case 'NewExpression': {
+                  const name = cleanPath(memberPath(n.callee));
+                  if (n.callee.type === 'Identifier') link(n.callee, ctx);
+                  if (NET.has(name)) push(net, name, ctx.rec);
+                  if (name === 'Audio') { const v = literalOf(n.arguments[0], ctx.scope); if (v) { ctx.rec.sounds.add(short(v.split('/').pop(), 20)); addResource(v, ctx.script.file, line(), 'js'); } }
+                  break;
+                }
+                case 'AssignmentExpression': {
+                  const L = n.left;
+                  if (L.type === 'MemberExpression' && !L.computed && /^on[a-z]+$/.test(L.property.name) && n.operator === '=') { addEvent(L.property.name.slice(2), L.object, n.right, ctx, line()); break; }
+                  write(L, ctx);
+                  if (L.type === 'Identifier') { const b = ctx.scope.find(L.name); if (b && !b.fnKey) classify(b, n.right, ctx.scope); }
+                  if (L.type === 'MemberExpression' && !L.computed) {
+                    const v = literalOf(n.right, ctx.scope);
+                    if (L.property.name === 'className' && v) v.split(/\s+/).forEach(x => { if (x) ctx.rec.classes.add(x); });
+                    if (L.property.name === 'id' && v) dynIds.add(v);
+                  }
+                  if (n.operator === '=') reassign(n, ctx);
+                  break;
+                }
+                case 'UpdateExpression': write(n.argument, ctx); break;
+                case 'UnaryExpression':
+                  if (n.operator === 'delete') write(n.argument, ctx);
+                  else if (n.operator === 'typeof' && n.argument.type === 'Identifier') guarded.add(n.argument.name);
+                  break;
+                case 'MemberExpression': {
+                  const mp = memberPath(n);
+                  if (mp && mp.length === 2 && mp[0] === 'window') guarded.add(mp[1]);
+                  if (mp && mp.length === 2 && mp[0] === 'localStorage' && !/^(getItem|setItem|removeItem|clear|key|length)$/.test(mp[1])) push(storage, `localStorage «${mp[1]}»`, ctx.rec);
+                  break;
+                }
+                case 'Literal': if (typeof n.value === 'string') str(n.value, ctx, line()); break;
+                case 'TemplateLiteral': str(n.quasis.map(q => q.value.cooked ?? q.value.raw).join('*'), ctx, line()); break;
+                case 'SwitchStatement': {
+                  const cs = n.cases.map(c => c.test && c.test.type === 'Literal' && typeof c.test.value === 'string' ? c.test.value : null).filter(Boolean);
+                  if (cs.length >= 3) cs.forEach(v => ctx.rec.cases.add(short(v, 16)));
+                  break;
+                }
+                case 'ImportDeclaration': case 'ExportAllDeclaration': case 'ExportNamedDeclaration': {
+                  const v = n.source?.value;
+                  if (v) { if (/^[./]/.test(v)) addResource(v, ctx.script.file, line(), 'import'); else externalLibs.add(v); }
+                  break;
+                }
+              }
+            }
+            function refChildren(n) {
+              switch (n.type) {
+                case 'MemberExpression': return n.computed ? [n.object, n.property] : [n.object];
+                case 'Property': return n.computed ? [n.key, n.value] : [n.value];
+                case 'MethodDefinition': case 'PropertyDefinition': return n.value ? [n.value] : [];
+                case 'VariableDeclarator': return n.init ? [n.init] : [];
+                case 'FunctionDeclaration': case 'FunctionExpression': case 'ArrowFunctionExpression': return n.params.filter(p => p.type === 'AssignmentPattern').map(p => p.right).concat(n.body);
+                case 'ClassDeclaration': case 'ClassExpression': return [n.superClass, n.body].filter(Boolean);
+                case 'AssignmentExpression': return n.left.type === 'Identifier' ? [n.right] : [n.left, n.right];
+                case 'LabeledStatement': return [n.body];
+                case 'BreakStatement': case 'ContinueStatement': case 'ImportDeclaration': case 'ExportAllDeclaration': return [];
+                default: return children(n);
+              }
+            }
+            function walk(n, ctx) {
+              let c = ctx;
+              if (SCOPE.has(n)) c = { ...c, scope: SCOPE.get(n) };
+              if (isFn(n)) {
+                const r = RECORD.get(n);
+                if (r) c = { ...c, rec: r, load: c.load && r.wrap };
+                else if (!c.scope.app) c = { ...c, load: false };
+              } else if (n.type === 'ClassDeclaration' || n.type === 'ClassExpression') c = { ...c, load: false };
+              anc.push(n);
+              visit(n, c);
+              for (const k of refChildren(n)) walk(k, c);
+              anc.pop();
+            }
+            for (const s of scripts) if (s.ast) {
+              const top = { key: '(top)' + s.order, calls: new Set(), maybe: new Set(), writes: new Map(), ids: new Set(), classes: new Set(), sounds: new Set(), cases: new Set(), aliases: [], name: '(inicio)', script: s };
+              tops.push(top);
+              anc.length = 0;
+              anc.push(s.ast);
+              for (const st of s.body) walk(st, { script: s, scope: s.scope, rec: top, load: true });
+            }
+            // scripts con error de sintaxis: índice aproximado por texto para no perderlos
+            for (const s of scripts) if (s.broken) {
+              const re = /^[ \t]*(?:export\s+)?(?:async\s+)?function\s*\*?\s*([\w$]+)|^[ \t]*(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:function\b|\([^()\n]*\)\s*=>|[\w$]+\s*=>)|^[ \t]*(?:window\.)?([\w$.]+)\s*=\s*(?:async\s*)?function\b/gm;
+              const line = lineFinder(s.src);
+              for (const m of s.src.matchAll(re)) {
+                const name = m[1] || m[2] || m[3], l = s.offset + line(m.index);
+                makeRecord({ kind: 'approx', name, key: name + '#' + records.length, script: s, file: s.file, line: l, end: l });
+              }
+            }
+
+            // manejadores en atributos HTML
+            const attrHandlers = new Map();
+            if (html) for (const el of html.elements) for (const [k, v] of Object.entries(el.attrs)) {
+              let code = null;
+              if (/^on[a-z]+$/.test(k)) code = decode(v.replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'"));
+              else if (k === 'href' && /^javascript:/i.test(v)) code = v.slice(11);
+              if (!code || !code.trim()) continue;
+              let ast;
+              try { ast = acorn.parse(code, { ecmaVersion: 'latest', allowReturnOutsideFunction: true }); }
+              catch (e) { errors.push(`${k} con sintaxis rota en ${el.line}: ${short(code, 40)}`); continue; }
+              const found = [];
+              const scan = n => {
+                if (n.type === 'CallExpression') {
+                  const mp = memberPath(n.callee);
+                  if (mp && mp[0] !== 'this') {
+                    const full = cleanPath(mp), h = fromHTML(full);
+                    if (h.key) { found.push(h.key); referenced.add(h.key); }
+                    else if (h.hidden) hiddenHandlers.set(full, el.line);
+                    else if (h.unknown && !ids.has(full.split('.')[0])) missingHandlers.set(full, el.line);
+                  }
+                }
+                children(n).forEach(scan);
+              };
+              scan(ast);
+              if (found.length) { if (!attrHandlers.has(el)) attrHandlers.set(el, []); attrHandlers.get(el).push(...found); }
+            }
+
+            // ----- 6. derivados -----
+            const callers = new Map();
+            for (const r of records.concat(tops)) for (const k of r.calls) if (k !== r.key) push(callers, k, r.key);
+            const nameCount = new Map();
+            for (const r of records) if (!/^(swap|wrapcall)$/.test(r.kind)) nameCount.set(r.name, (nameCount.get(r.name) || 0) + 1);
+            const disp = (key, from) => {
+              const r = groups.get(key).filter(x => !/^(swap|wrapcall)$/.test(x.kind)).pop();
+              if (r.kind === 'handler' || r.kind === 'timer') return '@' + r.line;
+              if (from?.owner && r.owner === from.owner && r.name.startsWith(r.owner + '.')) return r.name.slice(r.owner.length);
+              return /[#¤]/.test(key) && nameCount.get(r.name) > 1 ? `${r.name}:${r.line}` : r.name;
+            };
+
+            const utils = new Set();
+            const utilMin = Math.max(8, Math.ceil(records.length * 0.03));
+            for (const [k, rs] of groups) {
+              const fan = callers.get(k)?.size || 0;
+              const b = G.find(k);
+              if ((b?.domAlias && fan >= 2) || (fan >= utilMin && (rs.every(r => r.end - r.line < 8) || /^(\$|toast|sfx|play|log|el|qs|byId|clamp|rand|rnd|sleep|fmt|format)/i.test(k)))) utils.add(k);
+            }
+
+            // parches / redefiniciones
+            const dead = new Set(), wrapped = new Set(), patches = [];
+            const alternative = (x, y) => (x.branch || []).some(([n, k]) => (y.branch || []).some(([m, j]) => n === m && j !== k));
+            // e se ejecuta siempre que se ejecute d
+            const covers = (e, d) => (e.branch || []).every(([n, k]) => (d.branch || []).some(([m, j]) => n === m && j === k));
+            for (const [key, rs] of groups) {
+              if (rs.length < 2 || key.includes('#')) continue;
+              const load = rs.filter(r => !r.runtime && !/^(class|get|set|expr|handler|timer)$/.test(r.kind));
+              const rt = rs.filter(r => r.runtime && /^(assign|swap|wrapcall)$/.test(r.kind));
+              load.sort((a, b) => a.script.order - b.script.order || (a.kind === 'decl' ? 0 : 1) - (b.kind === 'decl' ? 0 : 1) || a.line - b.line);
+              if (!load.length || (!rt.length && load.every((a, i) => load.every((b, j) => i === j || alternative(a, b))))) continue;
+              const wraps = r => r.kind === 'wrapcall' || r.aliases.some(a => a.key === key);
+              for (let i = load.length - 2; i >= 0; i--) {
+                const killer = load.slice(i + 1).find(e => covers(e, load[i]));
+                if (!killer) continue;
+                if (wraps(killer) && !dead.has(killer)) wrapped.add(load[i]); else dead.add(load[i]);
+              }
+              let text = at(load[0].file, load[0].line);
+              for (let i = 1; i < load.length; i++) {
+                const r = load[i];
+                if (alternative(r, load[i - 1])) { text += '|' + at(r.file, r.line); continue; }
+                const how = r.kind === 'swap' ? 'usa ' + disp(r.to) : wraps(r) ? 'envuelve' : covers(r, load[i - 1]) ? 'reemplaza' : 'reemplaza solo a veces';
+                text += ` → ${at(r.file, r.line)} ${how}`;
+              }
+              if (rt.length) text += ` · además se reasigna en ejecución en ${cap(rt.map(r => at(r.file, r.line)), 3)}`;
+              if (load.length > 1 || rt.length) patches.push({ key: load[0].name, text, n: load.length });
+              // alias capturado y luego redeclarado con "function" en el mismo script = recursión infinita
+              for (const s of scripts) {
+                const d = load.filter(r => r.kind === 'decl' && r.script === s).pop();
+                const a = d && d.aliases.find(a => a.key === key && a.binding.script === s && a.binding.app && a.binding.node);
+                if (a) {
+                  const captured = s.offset + a.binding.node.loc.start.line;
+                  if (!load.some(x => x.script === s && x.kind !== 'decl' && x.line < captured))
+                    errors.push(`${key}: recursión infinita. \`${a.binding.name}\` (${at(s.file, captured)}) guarda ya la versión de ${at(s.file, d.line)} por hoisting y esta se llama a sí misma`);
+                }
+              }
+            }
+            patches.sort((a, b) => b.n - a.n);
+            // listeners/timers que se quedaron con la función vieja
+            for (const d of directRefs) {
+              const b = d.scope.find(d.name), rs = b?.fnKey && groups.get(b.fnKey);
+              if (!rs || rs.length < 2) continue;
+              const later = rs.find(r => !r.runtime && (r.script.order > d.script.order || (r.script === d.script && r.kind !== 'decl' && r.line > d.line)));
+              if (later) checks.push(`${d.what} (${at(d.script.file, d.line)}) guardó la versión anterior de ${d.name}: el parche de ${at(later.file, later.line)} no le afecta`);
+            }
+            // let/const repetido entre <script> clásicos
+            const topNames = new Map();
+            for (const s of scripts) if (s.ast && !s.module) {
+              const mine = [];
+              for (const st of s.ast.body) {
+                if (st.type === 'VariableDeclaration') st.declarations.forEach(d => patternIds(d.id).forEach(id => mine.push([id.name, st.kind, d])));
+                else if ((st.type === 'FunctionDeclaration' || st.type === 'ClassDeclaration') && st.id) mine.push([st.id.name, st.type === 'ClassDeclaration' ? 'class' : 'function', st]);
+              }
+              let blocked = false;
+              for (const [name, kind, node] of mine) {
+                const prev = topNames.get(name), line = s.offset + node.loc.start.line;
+                if (prev && prev.s !== s && (/^(let|const|class)$/.test(kind) || /^(let|const|class)$/.test(prev.kind))) {
+                  errors.push(`SyntaxError: \`${name}\` (${prev.kind} en ${prev.at}) se vuelve a declarar (${kind}) en ${at(s.file, line)} → ese segundo <script> entero NO se ejecuta`);
+                  blocked = true;
+                }
+              }
+              if (!blocked) for (const [name, kind, node] of mine) if (!topNames.has(name)) topNames.set(name, { s, kind, at: at(s.file, s.offset + node.loc.start.line) });
+            }
+            for (const [name, line] of missingHandlers) errors.push(`manejador llama a ${name}() que no existe (${line})${suggest(name)}`);
+            for (const [name, line] of hiddenHandlers) errors.push(`manejador llama a ${name}() (${line}) pero no es global: está dentro de otra función → falla al pulsar`);
+            function suggest(name) {
+              let best = null, bd = 3;
+              for (const k of groups.keys()) {
+                if (k.includes('#') || k.startsWith('@') || Math.abs(k.length - name.length) > 2) continue;
+                const d = distance(k, name);
+                if (d < bd) { bd = d; best = k; }
+              }
+              return best ? ` · ¿quisiste ${best}?` : '';
+            }
+            function distance(a, b) {
+              let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+              for (let i = 1; i <= a.length; i++) {
+                const row = [i];
+                for (let j = 1; j <= b.length; j++) row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+                prev = row;
+              }
+              return prev[b.length];
+            }
+            const hasExternal = externalLibs.size || libs.length || scripts.some(s => s.module || s.broken);
+            if (!hasExternal) for (const [name, line] of [...unknownCalls].filter(([n]) => !guarded.has(n)).slice(0, 6)) if (!ids.has(name)) checks.push(`${name}() no está declarada en ningún script (${line})${suggest(name)}`);
+
+            // ----- 7. salida -----
+            const sections = [];
+            const section = (title, rows) => { rows = rows.filter(Boolean); if (rows.length) sections.push(`## ${title}\n${rows.join('\n')}`); };
+
+            // pantallas y controles
+            const controlHandlers = new Map(), usedEvents = new Set(), screenLines = [];
+            const isControl = el => (/^(button|input|select|textarea)$/.test(el.tag) && el.attrs.type !== 'hidden') || Object.keys(el.attrs).some(k => /^on(click|change|input|submit|pointer|touch|key|mouse)/.test(k)) || /(^|[\s_-])(btn|button)($|[\s_-])/i.test(el.attrs.class || '');
+            const matches = (el, sel) => {
+              if (sel === el.attrs.id) return true;
+              const last = sel.trim().split(/\s*[\s>+~]\s*/).pop().replace(/\[[^\]]*\]|::?[\w-]+(\([^)]*\))?/g, '');
+              if (!/^[\w-]*([#.][\w-]+)+$/.test(last)) return false;
+              const tag = last.match(/^[\w-]+/)?.[0];
+              if (tag && tag !== el.tag) return false;
+              const cls = (el.attrs.class || '').split(/\s+/);
+              return [...last.matchAll(/([#.])([\w-]+)/g)].every(m => m[1] === '#' ? el.attrs.id === m[2] : cls.includes(m[2]));
+            };
+            if (html) {
+              const controls = html.elements.filter(isControl);
+              for (const el of controls) {
+                const keys = new Set(attrHandlers.get(el) || []);
+                events.forEach((ev, i) => { if (matches(el, ev.target)) { ev.keys.forEach(k => keys.add(k)); usedEvents.add(i); } });
+                controlHandlers.set(el, [...keys]);
+              }
+              const counted = new Map();
+              for (const el of controls) for (let p = el.parent; p; p = p.parent) counted.set(p, (counted.get(p) || 0) + 1);
+              const isScreen = el => el.attrs.id && !isControl(el) && el.children.length && (el.tag === 'dialog' || SCREEN.test(el.attrs.id + ' ' + (el.attrs.class || '')) || (el.parent?.tag === 'body' && counted.get(el) >= 2));
+              const screens = html.elements.filter(isScreen);
+              const owner = el => { for (let p = el.parent; p; p = p.parent) if (screens.includes(p)) return p; return null; };
+              const byScreen = new Map();
+              for (const el of controls) { const s = owner(el); if (!byScreen.has(s)) byScreen.set(s, []); byScreen.get(s).push(el); }
+              const textOf = (el, d = 0) => (el.raw !== undefined ? '' : el.text) + (d < 4 ? el.children.map(c => ' ' + textOf(c, d + 1)).join('') : '');
+              const describe = el => {
+                const label = short(decode(textOf(el)).trim() || el.attrs['aria-label'] || el.attrs.title || el.attrs.placeholder || el.attrs.value || '', 18);
+                const fns = controlHandlers.get(el);
+                if (!fns.length && !el.attrs.id) return null;
+                return (label && el.tag !== 'select' ? `«${label}»` : '') + (el.attrs.id ? '#' + el.attrs.id : '') + (fns.length ? '→' + cap(fns.map(k => disp(k)), 3) : '');
+              };
+              const rows = [];
+              const list = els => {
+                const seen = new Map();
+                for (const d of els.map(describe).filter(Boolean)) seen.set(d, (seen.get(d) || 0) + 1);
+                return cap([...seen].map(([d, n]) => n > 1 ? `${d}×${n}` : d), 10, ' ');
+              };
+              for (const s of screens.slice(0, 40)) {
+                screenLines.push(s.line);
+                let depth = 0;
+                for (let p = owner(s); p; p = owner(p)) depth++;
+                rows.push(`${' '.repeat(Math.min(depth, 3))}#${s.attrs.id}:${s.line} ${list(byScreen.get(s) || [])}`.trimEnd());
+              }
+              if (screens.length > 40) rows.push(`+${screens.length - 40} contenedores`);
+              const rest = list(byScreen.get(null) || []);
+              if (rest) rows.push(`sueltos: ${rest}`);
+              for (const el of html.elements) if (el.tag === 'canvas') rows.push(`canvas#${el.attrs.id || '?'}:${el.line}`);
+              section('PANTALLAS id:línea «botón»#id→función', rows);
+            }
+            const evRows = new Map();
+            events.forEach((ev, i) => {
+              if (usedEvents.has(i) || !ev.keys.length) return;
+              const k = `${ev.type} ${ev.target}`;
+              ev.keys.forEach(x => push(evRows, k, disp(x)));
+            });
+            section('OTROS EVENTOS', [cap([...evRows].map(([k, v]) => `${k}→${cap([...v], 3)}`), 30, ' · ')]);
+            const boot = new Set();
+            for (const r of tops.concat(records.filter(r => r.kind === 'handler' && r.wrap))) for (const k of r.calls) if (!utils.has(k) && groups.has(k)) boot.add(disp(k));
+            section('AL CARGAR', [cap([...boot], 14, ' ')]);
+
+            // datos y estado global
+            const writers = new Map();
+            for (const r of records) for (const root of r.writes.keys()) push(writers, root, r.key);
+            const keysOf = o => o.properties.filter(p => p.type === 'Property' && !isFn(p.value)).map(keyName);
+            const common = objs => {
+              const c = new Map();
+              objs.forEach(o => keysOf(o).forEach(k => c.set(k, (c.get(k) || 0) + 1)));
+              return [...c].filter(([, n]) => n >= Math.max(2, objs.length / 2)).map(([k]) => k);
+            };
+            function shape(e) {
+              if (!e) return { text: '' };
+              if (e.type === 'CallExpression' && cleanPath(memberPath(e.callee)) === 'Object.freeze') e = e.arguments[0];
+              if (e.type === 'ObjectExpression') {
+                const keys = keysOf(e), objs = e.properties.map(p => p.value).filter(v => v?.type === 'ObjectExpression');
+                if (objs.length >= 3 && objs.length >= keys.length * 0.7) return { text: `{${keys.length}: ${cap(keys, 4)}} c/u {${cap(common(objs), 10)}}`, rich: true };
+                return { text: `{${cap(keys, 14)}}`, rich: keys.length > 1, keys };
+              }
+              if (e.type === 'ArrayExpression') {
+                const n = e.elements.length, objs = e.elements.filter(x => x?.type === 'ObjectExpression');
+                if (objs.length >= 2) return { text: `[${n}]{${cap(common(objs), 10)}}`, rich: true };
+                const lits = e.elements.filter(x => x?.type === 'Literal').map(x => short(String(x.value), 12));
+                return { text: `[${n}]${lits.length ? ' ' + cap(lits, 3) : ''}`, rich: n >= 3 };
+              }
+              if (e.type === 'NewExpression') return { text: '=new ' + cleanPath(memberPath(e.callee)) };
+              if (e.type === 'Literal') return { text: '=' + short(JSON.stringify(e.value) ?? String(e.value), 10) };
+              return { text: '' };
+            }
+            const state = [], scalars = [];
+            for (const b of bindings) {
+              if (!b.app || !/^(var|let|const|implicit)$/.test(b.kind) || b.fnKey || b.dom || !b.script) continue;
+              if (isFn(b.init) || (b.init?.type === 'CallExpression' && isFn(b.init.callee))) continue;
+              const s = shape(b.init), w = writers.get(b.name)?.size || 0;
+              if (!b.node?.loc || (!s.rich && w < 2)) continue;
+              const from = b.script.offset + b.node.loc.start.line, to = b.script.offset + b.node.loc.end.line;
+              const where = `${b.name}:${at(b.script.file, from)}${to - from >= 5 ? '-' + to : ''}`;
+              if (!s.rich && !s.keys?.length) { scalars.push({ text: where + (w > 8 ? `×${w}` : ''), w }); continue; }
+              let extra = '';
+              if (s.keys) {
+                const added = new Set();
+                for (const r of records) for (const p of r.writes.get(b.name) || []) if (!s.keys.includes(p.split('.')[0])) added.add(p.split('.')[0]);
+                if (added.size) extra = ` +luego ${cap([...added], 6)}`;
+              }
+              state.push({ line: from, score: w * 3 + Math.min((to - from) / 10, 10), text: `${where} ${s.text}${extra}` });
+            }
+            state.sort((a, b) => b.score - a.score);
+            const stateRows = state.slice(0, 30).sort((a, b) => a.line - b.line).map(x => x.text);
+            if (state.length > 30) stateRows.push(`+${state.length - 30} datos menores`);
+            if (scalars.length) stateRows.push('simples: ' + cap(scalars.sort((a, b) => b.w - a.w).map(x => x.text), 20, ' '));
+            section('DATOS Y ESTADO nombre:línea forma', stateRows);
+            section('UTILIDADES (se omiten en →)', [[...utils].map(k => { const r = groups.get(k).slice(-1)[0]; return `${r.name}:${at(r.file, r.line)}×${callers.get(k)?.size || 0}`; }).join(' ')]);
+
+            // CSS, recursos, red y diagnósticos
+            const after = [];
+            const tail = (title, rows) => { rows = rows.filter(Boolean); if (rows.length) after.push(`## ${title}\n${rows.join('\n')}`); };
+            for (const g of commentGroups(css.comments)) { const t = bannerTitle(g.text); if (t) cssParts.push(`${g.line} ${t}`); }
+            const kf = [...css.keyframes].map(([k, l]) => {
+              const used = [...css.classAnim].filter(([, a]) => a.split(/[\s,]+/).includes(k)).map(([c]) => '.' + c);
+              return `${k}:${l}${used.length ? '(' + cap(used, 2) + ')' : ''}`;
+            });
+            tail('CSS', [
+              cssParts.length && 'secciones: ' + cap(cssParts, 30, ' · '),
+              css.vars.size && `variables(${css.vars.size}) desde ${[...css.vars.values()][0].line}: ${cap([...css.vars.keys()], 16, ' ')}`,
+              kf.length && 'keyframes: ' + cap(kf, 24, ' '),
+              css.media.length && '@media: ' + cap([...css.media.reduce((m, x) => m.set(x.q, (m.get(x.q) || []).concat(x.line)), new Map())].map(([q, l]) => `${q}:${cap(l, 4)}`), 6, ' · '),
+            ]);
+            const folders = new Map(), patterns = new Set(), missing = new Map();
+            for (const r of resources) {
+              if (r.pattern) { patterns.add(r.ref); continue; }
+              if (/^(https?:)?\/\//.test(r.ref)) { externalLibs.add(r.ref); continue; }
+              let clean;
+              try { clean = decodeURIComponent(r.ref.split(/[?#]/)[0]); } catch (_) { clean = r.ref.split(/[?#]/)[0]; }
+              if (!clean) continue;
+              const dirs = r.from === 'js' ? [path.posix.dirname(doc.main), path.posix.dirname(r.file), '.'] : [path.posix.dirname(r.file), '.'];
+              const cands = clean.startsWith('/') ? [clean.slice(1)] : dirs.map(d => path.posix.join(d, clean));
+              const ext = (path.posix.extname(clean).slice(1) || '?').toLowerCase();
+              if (!/^(js|css|html?|mjs)$/.test(ext)) push(folders, `${path.posix.dirname(clean)}/ ${ext}`, clean);
+              if (!cands.some(doc.exists)) {
+                const other = cands.map(doc.caseless).find(Boolean);
+                missing.set(clean, other ? `${clean} (${at(r.file, r.line)}) existe como ${other}: GitHub Pages distingue mayúsculas` : `${clean} (${at(r.file, r.line)})`);
+              }
+            }
+            const libName = u => {
+              const m = u.match(/cdnjs\.cloudflare\.com\/ajax\/libs\/([^/]+)\/([^/]+)/) || u.match(/(?:jsdelivr\.net\/npm|unpkg\.com)\/((?:@[\w.-]+\/)?[\w.-]+)@([\w.-]+)/) || u.match(/gstatic\.com\/(firebase)js\/([\d.]+)/);
+              if (m) return `${m[1]}@${m[2]}`;
+              try { return new URL(u.startsWith('//') ? 'https:' + u : u).host; } catch (_) { return short(u, 30); }
+            };
+            tail('RECURSOS', [
+              externalLibs.size && 'externos: ' + cap([...new Set([...externalLibs].map(libName))], 14, ' '),
+              folders.size && 'locales: ' + cap([...folders].map(([k, v]) => v.size === 1 ? [...v][0] : `${k}×${v.size}`), 16, ' · '),
+              patterns.size && 'rutas dinámicas: ' + cap([...patterns], 6, ' '),
+            ]);
+            const users = v => cap([...new Set([...v].map(r => r.key.startsWith('(top)') ? 'al-cargar' : disp(r.key)))], 5);
+            tail('GUARDADO Y RED', [...storage, ...net].slice(0, 24).map(([k, v]) => `${k}: ${users(v)}`));
+
+            if (missing.size) checks.push('recursos que no encuentro: ' + cap([...missing.values()], 8, ' · '));
+            const badRefs = [];
+            const idExists = i => ids.has(i) || dynIds.has(i) || [...dynIds].some(d => d.includes('*') && d.replace(/\*/g, '') && new RegExp('^' + d.split('*').map(x => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$').test(i)) || (i.includes('*') && [...ids.keys()].some(x => x.startsWith(i.split('*')[0]) && x.endsWith(i.split('*').pop())));
+            if (html) {
+              for (const [i, l] of idRefs) if (i.replace(/\*/g, '') && !idExists(i)) badRefs.push(`#${i} (${l})`);
+              for (const [s, l] of selRefs) { const m = s.match(/^([#.])([\w-]+)$/); if (m && !(m[1] === '#' ? idExists(m[2]) : htmlClasses.has(m[2]) || css.classes.has(m[2]))) badRefs.push(`${s} (${l})`); }
+            }
+            if (badRefs.length) checks.push('ids/selectores que el JS busca y no veo creados: ' + cap(badRefs, 10, ' · '));
+            const orphan = records.filter(r => /^(decl|var)$/.test(r.kind) && !referenced.has(r.key) && !strWords.has(r.name) && !dead.has(r) && !wrapped.has(r) && !(groups.get(r.key).length > 1));
+            if (orphan.length) checks.push('sin llamadas visibles (¿código muerto?): ' + cap(orphan.map(r => `${r.name}:${at(r.file, r.line)}`), 10, ' '));
+            if (errors.length) sections.unshift(`## ERRORES (revisar primero)\n${[...new Set(errors)].slice(0, 14).join('\n')}`);
+            if (patches.length) sections.splice(errors.length ? 1 : 0, 0, `## PARCHES (orden de ejecución; manda la última)\n${patches.slice(0, 40).map(p => `${p.key}: ${p.text}`).join('\n')}${patches.length > 40 ? `\n+${patches.length - 40}` : ''}`);
+            if (checks.length) after.push(`## REVISAR (sospechas, confirmar en el código)\n${[...new Set(checks)].slice(0, 12).join('\n')}`);
+
+            // ----- 8. índice de funciones con presupuesto -----
+            const partList = [];
+            for (const s of scripts) {
+              const comments = (s.comments || []).map(c => ({ text: c.value, line: s.offset + c.loc.start.line, end: s.offset + c.loc.end.line, pos: c.start }));
+              const mine = records.filter(r => r.script === s);
+              const found = [];
+              for (const g of commentGroups(comments)) {
+                const title = bannerTitle(g.text);
+                if (title && !mine.some(r => !r.wrap && r.kind !== 'class' && r.line < g.line && r.end > g.end)) found.push({ file: s.file, line: g.line, title });
+              }
+              const start = s.external ? 1 : s.line;
+              if (!found.length || found[0].line > start + 4) {
+                const first = comments[0] && comments[0].line <= start + 2 ? hint(s.comments[0].value) : null;
+                found.unshift({ file: s.file, line: start, title: first || (s.idAttr ?? '') });
+              } else found[0].line = start;
+              partList.push(...found);
+            }
+            const partRecs = partList.map(() => []);
+            for (const r of records) {
+              if (/^(swap|wrapcall)$/.test(r.kind)) continue;
+              let best = -1;
+              for (let i = 0; i < partList.length; i++) if (partList[i].file === r.file && partList[i].line <= r.line && (best < 0 || partList[i].line >= partList[best].line)) best = i;
+              if (best >= 0) partRecs[best].push(r);
+            }
+            const keywords = rs => {
+              const c = new Map();
+              for (const r of rs) for (const w of r.name.replace(/^@.*/, '').split(/(?<=[a-z])(?=[A-Z])|[_.#$\d\s]+/)) {
+                const k = w.toLowerCase();
+                if (k.length > 2 && !STOPWORDS.has(k)) c.set(k, (c.get(k) || 0) + 1);
+              }
+              return [...c].filter(([, n]) => n > 1).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k]) => k).join(',');
+            };
+            const nameOf = r => {
+              const mark = dead.has(r) ? '✗' : wrapped.has(r) ? '↻' : '';
+              let n = r.name;
+              if (r.kind === 'handler') n = `@${r.type}${r.target && r.target !== '?' ? ' ' + r.target : ''}`;
+              else if (r.kind === 'class') n = 'class ' + r.name;
+              return mark + n;
+            };
+            const span = r => r.end - r.line >= 39 ? `${r.line}-${r.end}` : String(r.line);
+            const noisy = new Set([...writers].filter(([root, w]) => w.size > Math.max(12, records.length * 0.1) && !records.some(r => r.writes.get(root)?.size)).map(([root]) => root));
+            const STOP = set('de la el los las un una del en para por the an of to funcion función function');
+            const redundant = (c, name) => (c.toLowerCase().match(/\p{L}{3,}/gu) || []).every(w => STOP.has(w) || name.toLowerCase().includes(w));
+            function detail(r) {
+              const out = [];
+              if (r.comment && !redundant(r.comment, r.name)) out.push(`«${r.comment}»`);
+              const calls = [...r.calls].filter(k => k !== r.key && !utils.has(k) && groups.has(k)).map(k => disp(k, r));
+              const maybe = [...r.maybe].filter(k => !r.calls.has(k) && k !== r.key).map(k => '~' + disp(k, r));
+              if (calls.length + maybe.length) out.push('→' + cap(calls.concat(maybe), 8));
+              const writes = [...r.writes].filter(([root]) => !noisy.has(root)).map(([root, props]) => !props.size ? root : props.size === 1 ? `${root}.${[...props][0]}` : `${root}{${cap([...props], 4)}}`);
+              if (writes.length) out.push('=' + cap(writes, 5));
+              if (r.ids.size) out.push('#' + cap([...r.ids], 4));
+              const fx = [...new Set([...r.classes].flatMap(c => c.split(/\s+/)).filter(c => css.classAnim.has(c)))];
+              if (fx.length) out.push('fx:' + cap(fx, 3));
+              if (r.sounds.size) out.push('snd:' + cap([...r.sounds], 3));
+              if (r.cases.size) out.push('case:' + cap([...r.cases], 8));
+              if (r.dyn) out.push('~llamada dinámica');
+              return out.join(' ');
+            }
+            const score = r => Math.min(callers.get(r.key)?.size || 0, 12) * 2 + Math.min(r.calls.size, 10) + r.writes.size * 2 + Math.min(r.ids.size, 4) + Math.min((r.end - r.line) / 20, 10) + (r.comment ? 2 : 0) + (r.cases.size ? 4 : 0) + (r.kind === 'handler' ? 2 : 0) - (r.kind === 'prop' ? 2 : 0) - (dead.has(r) ? 20 : 0);
+
+            const listed = records.filter(r => !/^(swap|wrapcall)$/.test(r.kind) && !(utils.has(r.key) && groups.get(r.key).length === 1));
+            const totalLines = [doc.html, ...doc.js, ...doc.css].filter(Boolean).reduce((n, f) => n + doc.read(f).split('\n').length, 0);
+            const banners = htmlParts.filter(h => !screenLines.some(l => l >= h.line && l <= h.line + 2)).map(h => h.text);
+            const head = [`# MAPA ${doc.html || doc.label} · ${totalLines} líneas · ${listed.length} funciones`,
+              blocks.length && `bloques: ${cap(blocks, 30, ' · ')}`,
+              libs.length && `librerías pegadas (no indexadas): ${cap(libs, 10, ' · ')}`,
+              banners.length && `HTML: ${cap(banners, 24, ' · ')}`].filter(Boolean).join('\n');
+
+            // cuando no cabe todo, se comprime en escalones; siempre queda sitio para relaciones
+            const fan = r => callers.get(r.key)?.size || 0;
+            const tiny = (r, max) => r.end - r.line <= max && fan(r) <= 1 && r.kind !== 'handler' && !dead.has(r) && !wrapped.has(r) && !r.owner;
+            const inner = r => !!r.parent && r.parent.kind !== 'class' && r.kind !== 'handler';
+            const MODES = [
+              { sparse: false, hide: () => false },
+              { sparse: true, hide: () => false },
+              { sparse: true, hide: r => tiny(r, 2) },
+              { sparse: true, hide: r => tiny(r, 2) || inner(r) },
+              { sparse: true, hide: r => tiny(r, 8) || inner(r) },
+            ];
+            const lineCost = r => toks(':' + span(r));
+            const nameCost = (r, sparse) => toks(nameOf(r)) + (sparse ? 0.4 : lineCost(r));
+            const fixed = toks(head + sections.join('\n') + after.join('\n')) + partList.length * 6;
+            const room = Math.max(0, budget - fixed);
+            const namesCost = m => listed.reduce((n, r) => n + (m.hide(r) ? 0 : nameCost(r, m.sparse)), 0);
+            const level = Math.max(0, MODES.findIndex((m, i) => i === MODES.length - 1 || namesCost(m) <= room * 0.55));
+            const mode = MODES[level];
+            // proyectos descomunales: ni comprimidos caben todos los nombres; salen primero los menos conectados
+            const trimmed = new Set();
+            let names = namesCost(mode);
+            if (names > room * 0.6) {
+              for (const r of listed.filter(r => !mode.hide(r)).sort((a, b) => score(a) - score(b))) {
+                if (names <= room * 0.6) break;
+                trimmed.add(r);
+                names -= nameCost(r, mode.sparse);
+              }
+            }
+            const hide = r => mode.hide(r) || trimmed.has(r);
+            const details = new Map();
+            let used = fixed + names, eligible = 0;
+            for (const r of [...listed].sort((a, b) => score(b) - score(a))) {
+              const d = detail(r);
+              if (!d) continue;
+              eligible++;
+              const cost = toks(d) + (hide(r) ? nameCost(r, false) : mode.sparse ? lineCost(r) : 0) + 1;
+              if (used + cost <= budget) { details.set(r, d); used += cost; }
+            }
+            const hidden = new Set(listed.filter(r => hide(r) && !details.has(r)));
+            const inside = new Map();
+            const counted = r => inner(r) && shown.has(r.parent) && !hidden.has(r.parent);
+            const shown = new Set(listed);
+            for (const r of hidden) if (counted(r)) inside.set(r.parent, (inside.get(r.parent) || 0) + 1);
+
+            const index = [];
+            partList.forEach((part, i) => {
+              const rs = partRecs[i].filter(r => shown.has(r)).sort((a, b) => a.line - b.line || a.id - b.id);
+              if (!rs.length) return;
+              const title = part.title || keywords(rs);
+              index.push(`[${at(part.file, part.line)}${title ? ' ' + title : ''}]`);
+              let pack = [], indent = '';
+              const flush = () => { if (pack.length) index.push(indent + pack.join(' ')); pack = []; };
+              const emit = (r, label) => {
+                const more = inside.has(r) ? `(+${inside.get(r)} dentro)` : '';
+                if (details.has(r)) { flush(); index.push(`${indent}${label}:${span(r)}${more} ${details.get(r)}`); return; }
+                // en modo apretado solo lleva número la primera de cada renglón y las que se citan por línea
+                const numbered = !mode.sparse || !pack.length || r.kind === 'handler' || r.kind === 'timer' || nameCount.get(r.name) > 1 || r.end - r.line >= 39;
+                pack.push((numbered ? `${label}:${span(r)}` : label) + more);
+                if (pack.join(' ').length > 110) flush();
+              };
+              const visible = rs.filter(r => !hidden.has(r));
+              for (let k = 0; k < visible.length;) {
+                const r = visible[k];
+                const owner = r.kind === 'class' ? r.name : r.owner;
+                let j = k + 1;
+                while (owner && j < visible.length && visible[j].owner === owner) j++;
+                if (owner && (j - k >= 3 || (r.kind === 'class' && j - k >= 2))) {
+                  flush();
+                  indent = '';
+                  if (r.kind === 'class') emit(r, nameOf(r)); else index.push(`${owner}.`);
+                  flush();
+                  indent = ' ';
+                  for (const m of visible.slice(r.kind === 'class' ? k + 1 : k, j)) emit(m, nameOf(m).replace(owner + '.', ''));
+                  flush();
+                  indent = '';
+                  k = j;
+                } else { emit(r, nameOf(r)); k++; }
+              }
+              flush();
+              const rest = rs.filter(r => hidden.has(r) && !counted(r));
+              const about = rest.length > 5 ? keywords(rest) : '';
+              if (rest.length) index.push(`+${rest.length} más${about ? ': ' + about : ''}`);
+            });
+
+            if (index.length) sections.push(`## FUNCIONES por sección [línea título]\n${index.join('\n')}`);
+            return { text: [head, ...sections, ...after].join('\n'), functions: listed.length, detailed: details.size, eligible, level, records: records.filter(r => !/^(swap|wrapcall)$/.test(r.kind)), dead, swaps: records.filter(r => r.kind === 'swap').map(r => [r.name, groups.get(r.to).filter(x => !/^(swap|wrapcall)$/.test(x.kind)).pop()]), ids: html ? html.elements.filter(e => e.attrs.id) : [],
+              vars: bindings.filter(b => b.app && b.script && b.node?.loc && /^(var|let|const|class)$/.test(b.kind)).map(b => ({ name: b.name, file: b.script.file, line: b.script.offset + b.node.loc.start.line, end: b.script.offset + b.node.loc.end.line })) };
+          }
+
+          // ---------- principal ----------
+          function listFiles(dir = '') {
+            const out = [];
+            for (const e of fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : 1)) {
+              const rel = dir ? `${dir}/${e.name}` : e.name;
+              if (SKIP.has(e.name) || rel === OUT || EXCLUDE.some(x => rel.includes(x))) continue;
+              if (e.isDirectory()) out.push(...listFiles(rel)); else if (e.isFile()) out.push(rel);
+            }
+            return out;
+          }
+          const ALL = listFiles();
+          const cache = new Map();
+          const read = f => { if (!cache.has(f)) cache.set(f, fs.readFileSync(path.join(ROOT, f), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')); return cache.get(f); };
+          const lower = new Map(ALL.map(f => [f.toLowerCase(), f]));
+          const exists = p => fs.existsSync(path.join(ROOT, p));
+          const caseless = p => { const hit = lower.get(p.toLowerCase()); return hit && hit !== p ? hit : null; };
+
+          const htmls = ALL.filter(f => /\.html?$/i.test(f));
+          const jsAll = ALL.filter(f => /\.(js|mjs|cjs)$/i.test(f) && !/\.min\./i.test(f));
+          const cssAll = ALL.filter(f => /\.css$/i.test(f) && !/\.min\./i.test(f));
+          const skipped = ALL.filter(f => /\.(ts|tsx|jsx)$/i.test(f) || /\.min\.(js|css)$/i.test(f));
+          const claimed = new Set();
+          const docs = [];
+          // versiones viejas del mismo HTML: se comparan por nombres de función y solo se anota la diferencia
+          const fnNames = f => new Set([...read(f).matchAll(/\bfunction\s+([\w$]+)|\b(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:function\b|\([^()\n]*\)\s*=>|[\w$]+\s*=>)/g)].map(m => m[1] || m[2]));
+          const main = f => (/(^|\/)index\.html?$/i.test(f) ? 1e12 : 0) + read(f).length;
+          const kept = [], copies = [];
+          for (const h of htmls.sort((a, b) => main(b) - main(a))) {
+            const mine = fnNames(h);
+            const base = process.env.MAP_COPIAS !== '1' && mine.size >= 10 && kept.find(k => {
+              const both = [...mine].filter(n => k.names.has(n)).length;
+              return both / (mine.size + k.names.size - both) > 0.7;
+            });
+            if (!base) { kept.push({ h, names: mine }); continue; }
+            const only = [...mine].filter(n => !base.names.has(n)), lacks = [...base.names].filter(n => !mine.has(n));
+            copies.push(`${h} ≈ ${base.h}${only.length ? ` · solo en la copia: ${cap(only, 8, ' ')}` : ''}${lacks.length ? ` · le faltan: ${cap(lacks, 8, ' ')}` : ''}`);
+          }
+          const imports = f => [...read(f).matchAll(/\b(?:import|export)\b[^'"\n;]*?(?:\{[^}]*\}\s*)?(?:from\s*)?['"](\.{1,2}\/[^'"]+)['"]/g)].map(m => path.posix.join(path.posix.dirname(f), m[1]));
+          for (const { h } of kept) {
+            const refs = [...read(h).matchAll(/<(?:script|link)\b[^>]*?\s(?:src|href)\s*=\s*["']([^"']+)["']/gi)].map(m => path.posix.normalize(m[1].startsWith('/') ? m[1].slice(1) : path.posix.join(path.posix.dirname(h), m[1].split(/[?#]/)[0])));
+            const js = jsAll.filter(f => (refs.includes(f) || imports(h).includes(f)) && !claimed.has(f)), css = cssAll.filter(f => refs.includes(f) && !claimed.has(f));
+            for (let i = 0; i < js.length; i++) for (const dep of imports(js[i])) if (jsAll.includes(dep) && !js.includes(dep) && !claimed.has(dep)) js.push(dep);
+            [...js, ...css].forEach(f => claimed.add(f));
+            docs.push({ html: h, main: h, js, css });
+          }
+          const loose = jsAll.filter(f => !claimed.has(f)), looseCss = cssAll.filter(f => !claimed.has(f));
+          if (loose.length || looseCss.length) {
+            const main = [...loose, ...looseCss].sort((a, b) => read(b).length - read(a).length)[0];
+            docs.push({ html: null, main, js: loose, css: looseCss, label: 'archivos sueltos' });
+          }
+          if (!docs.length) { console.error('No hay archivos HTML/JS/CSS para mapear.'); process.exit(1); }
+
+          const weight = d => [d.html, ...d.js, ...d.css].filter(Boolean).reduce((n, f) => n + read(f).length, 0);
+          const sources = [...kept.map(k => k.h), ...jsAll, ...cssAll];
+          const srcT = toks(sources.map(read).join('\n'));
+          const BUDGET = FIXED_BUDGET ? Math.max(2000, FIXED_BUDGET) : Math.min(16000, Math.max(8000, Math.round(srcT * 0.015)));
+          const total = docs.reduce((n, d) => n + weight(d), 0) || 1;
+          const legend = `Leer: nombre:línea (ini-fin si mide 40+; sin número: está tras la anterior) · →llama a · =modifica · #ids · «comentario» · fx: animación · snd: sonido · case: mensajes de un switch · @ manejador anónimo · .x método del mismo objeto · ~ dudoso · ✗ no se ejecuta (reemplazada) · ↻ envuelta por un parche · +N no listadas. ¿Quién llama a X? Busca X tras →. Para editar, pide el código por nombre o número de línea (workflow → campo «pedir»); no supongas lo que no está aquí.`;
+          const out = [legend];
+          const stats = [], results = [];
+          for (const d of docs) {
+            Object.assign(d, { read, exists, caseless });
+            const share = (docs.length === 1 ? BUDGET : Math.max(800, Math.round(BUDGET * weight(d) / total))) - toks(legend);
+            try {
+              let r = analyze(d, share);
+              // la estimación por partes se queda corta (saltos, cabeceras): se corrige sobre el texto real
+              for (let i = 0, goal = share; i < 3 && toks(r.text) > share * 1.02; i++) {
+                goal -= toks(r.text) - share;
+                const next = analyze(d, goal);
+                if (toks(next.text) >= toks(r.text)) break;
+                r = next;
+              }
+              results.push({ doc: d, ...r });
+              out.push(r.text);
+              stats.push(`${d.main}: ${r.functions} funciones, detalle en ${r.detailed}/${r.eligible}`);
+            } catch (e) {
+              out.push(`# MAPA ${d.main}\nNo se pudo analizar: ${e.message}`);
+              console.error(d.main, e.stack);
+            }
+          }
+          if (skipped.length) out.push(`## NO ANALIZADOS (minificados o TS/JSX)\n${cap(skipped, 10, ' ')}`);
+          if (copies.length) out.push(`## COPIAS (no indexadas)\n${cap(copies, 8, '\n')}`);
+          const result = out.join('\n\n') + '\n';
+          fs.writeFileSync(path.join(ROOT, OUT), result);
+          const mapT = toks(result);
+          const summary = `html_map.txt ≈ ${mapT} tokens · código ≈ ${srcT} tokens · mapa = ${(100 * mapT / Math.max(srcT, 1)).toFixed(1)}% del código`;
+          console.log(summary);
+          stats.forEach(s => console.log(s));
+          if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n\n${stats.join('\n')}\n`);
+
+          // ---------- código bajo pedido (MAP_FOCUS): nombres, #id, @línea, línea o desde-hasta ----------
+          if (FOCUS.length) {
+            const blocks = [];
+            const slice = (file, from, to) => {
+              const lines = read(file).split('\n'), a = Math.max(1, from), b = Math.min(to, lines.length);
+              return `// ${file} L${a}-${b}\n${lines.slice(a - 1, b).join('\n')}`;
+            };
+            const files = new Set(ALL);
+            for (const want of FOCUS) {
+              const before = blocks.length;
+              const at = want.match(/^(?:(.+):)?@?(\d+)(?:-(\d+))?$/);
+              if (at) {
+                const file = at[1] || results[0]?.doc.main, from = +at[2];
+                if (files.has(file)) {
+                  if (at[3]) blocks.push(slice(file, from, +at[3]));
+                  else {
+                    // una sola línea (p. ej. la de un error): la función más pequeña que la contiene
+                    const r = results.flatMap(x => x.records).filter(r => r.file === file && r.line <= from && r.end >= from).sort((a, b) => (a.end - a.line) - (b.end - b.line))[0];
+                    blocks.push(r ? slice(file, r.line, r.end) : slice(file, from - 10, from + 10));
+                  }
+                }
+              } else if (want.startsWith('#')) {
+                for (const x of results) for (const el of x.ids) if (el.attrs.id === want.slice(1)) blocks.push(slice(x.doc.html, el.line, el.end));
+              } else {
+                const name = want.replace(/^[✗↻]/, '');
+                for (const x of results) {
+                  for (const [from, r] of x.swaps) if (from === name) blocks.push(slice(r.file, r.line, r.end) + `\n// ^ se usa en lugar de ${name}`);
+                  for (const r of x.records) if (r.name === name || r.name.endsWith('.' + name)) blocks.push(x.dead.has(r) ? `// ${r.name}: versión muerta en ${r.file} L${r.line}-${r.end}, no incluida` : slice(r.file, r.line, r.end));
+                  for (const v of x.vars) if (v.name === name && !x.records.some(r => r.file === v.file && r.line === v.line)) blocks.push(slice(v.file, v.line, v.end));
+                }
+              }
+              if (blocks.length === before) {
+                const near = [...new Set(results.flatMap(x => x.records.map(r => r.name)).filter(n => n.toLowerCase().includes(want.toLowerCase())))];
+                blocks.push(`// no encontrado: ${want}${near.length ? ` · parecidos: ${cap(near, 8, ' ')}` : ''}`);
+              }
+            }
+            let text = [...new Set(blocks)].join('\n\n');
+            if (text.length > 200000) text = text.slice(0, 200000) + '\n// … cortado: pide menos cosas a la vez';
+            console.log('\n----- CÓDIGO PEDIDO -----\n' + text);
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n### Código pedido (copia y pega a la IA)\n\n\`\`\`\`js\n${text}\n\`\`\`\`\n`);
+          }
+          HTMLMAP_JS
+
+      - name: Generar, y subir solo si cambió
+        env:
+          MAP_FOCUS: ${{ inputs.pedir }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add html_map.txt
-
-          if git diff --cached --quiet; then
-            echo "No changes in html_map.txt."
-          else
-            git commit -m "chore: update HTML intelligence map [skip ci]"
-            git push
-          fi
+          export NODE_PATH="$RUNNER_TEMP/deps/node_modules"
+          for intento in 1 2 3; do
+            git fetch -q --depth=1 origin "$GITHUB_REF_NAME"
+            git reset -q --hard FETCH_HEAD
+            node "$RUNNER_TEMP/html_map.js"
+            git add -f html_map.txt
+            if git diff --cached --quiet; then
+              echo "Sin cambios en el mapa."
+              exit 0
+            fi
+            git commit -qm "chore: actualizar html_map.txt [skip ci]"
+            git push -q origin "HEAD:$GITHUB_REF_NAME" && exit 0
+          done
+          echo "No se pudo hacer push tras 3 intentos."
+          exit 1
