@@ -4,7 +4,7 @@
 #  Sube al repositorio (todos sueltos):
 #    index.html ..................... tu juego
 #    version.txt .................... solo el número: 1.0 / 1.1 / 1.2 / 2.0 / 3.0 ...
-#    Sounds/*.mp3 ................... (si no están, se bajan de KennyKressinR/Kartalbox)
+#    Sounds/ (música y dado) ........ (si no están, se bajan de KennyKressinR/Kartalbox)
 #    icon.png ....................... (opcional) icono cuadrado, ideal 1024x1024
 #    .github/workflows/build.yml .... este archivo
 #
@@ -38,7 +38,7 @@ env:
   APP_ID: app.kartalia.juego        # NO lo cambies nunca después de publicar
   CAP_VERSION: "8.5.3"              # Capacitor fijo (Gradle 8.14, Java 21)
   FULLSCREEN: "true"                # true = pantalla completa inmersiva
-  ORIENTATION: "portrait"           # portrait | landscape | auto
+  ORIENTATION: "auto"               # portrait | landscape | auto
   KEY_ALIAS: kartalia
   KEYSTORE_PATH: signing/kartalia.keystore
   KS_DEFAULT_PASS: kartalia-firma-estable
@@ -101,16 +101,20 @@ jobs:
           cp "$HTML" _apk/www/index.html
           # archivos sueltos extra (sonidos, imágenes, css, js...) junto al html
           find . -maxdepth 1 -type f \( -iname '*.css' -o -iname '*.js' -o -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.wav' -o -iname '*.m4a' -o -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' -o -iname '*.svg' -o -iname '*.ico' -o -iname '*.woff' -o -iname '*.woff2' -o -iname '*.ttf' -o -iname '*.otf' \) ! -iname 'icon.png' -exec cp {} _apk/www/ \;
-          for d in assets img images Sounds sounds audio fonts css js icons lib; do
+          for d in assets img images sounds audio fonts css js icons lib; do
             if [ -d "$d" ]; then cp -r "$d" "_apk/www/$d"; fi
           done
           # sonidos y música van DENTRO del APK (suenan sin internet)
           mkdir -p _apk/www/Sounds
           BASE=https://raw.githubusercontent.com/KennyKressinR/Kartalbox/main/Sounds
-          for s in dice heal hit1 musicmenu musicingame; do
+          # SOLO música y dado: quedan dentro del APK (la app no busca en GitHub)
+          for s in dice musicmenu musicingame musicingame1 musicingame2 musicingame3; do
             F="_apk/www/Sounds/$s.mp3"
-            [ -s "$F" ] || curl -fsSL --retry 3 "$BASE/$s.mp3" -o "$F" || { echo "::error::Falta Sounds/$s.mp3 (no está en el repo ni en Kartalbox/Sounds)"; exit 1; }
+            if [ -s "Sounds/$s.mp3" ]; then cp "Sounds/$s.mp3" "$F"
+            else curl -fsSL --retry 3 "$BASE/$s.mp3" -o "$F" || { rm -f "$F"; echo "::warning::Sounds/$s.mp3 no está en el repo (opcional)"; }
+            fi
           done
+          [ -s _apk/www/Sounds/musicingame.mp3 ] || { echo "::error::Falta Sounds/musicingame.mp3"; exit 1; }
 
       # ----------------------------------------------- proyecto Android + LAN nativa
       - name: Crear proyecto Android (Capacitor + plugins LAN)
@@ -138,7 +142,7 @@ jobs:
           npx cap add android
           npx cap sync android
           # comprobar que los plugins de red local quedaron dentro del APK
-          for f in cordova.js cordova_plugins.js plugins/cordova-plugin-zeroconf/www/zeroconf.js plugins/cordova-plugin-websocket-server/www/wsserver.js Sounds/dice.mp3 Sounds/heal.mp3 Sounds/hit1.mp3 Sounds/musicmenu.mp3 Sounds/musicingame.mp3; do
+          for f in cordova.js cordova_plugins.js plugins/cordova-plugin-zeroconf/www/zeroconf.js plugins/cordova-plugin-websocket-server/www/wsserver.js; do
             if [ ! -f "android/app/src/main/assets/public/$f" ]; then
               echo "::error::Falta $f dentro del APK"; exit 1
             fi
